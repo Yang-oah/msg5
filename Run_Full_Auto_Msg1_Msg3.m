@@ -480,7 +480,10 @@ for ii = 1:numel(runIndices)
     end
 
     summaryRows(end+1,1) = sumRow; %#ok<SAGROW>
-    writetable(struct2table(summaryRows), summaryCsv);
+    % Checkpoint every 5 jobs for crash safety; avoids O(N²) rewrite each iteration.
+    if mod(ii, 5) == 0
+        writetable(struct2table(summaryRows), summaryCsv);
+    end
 end
 
 summaryT = struct2table(summaryRows);
