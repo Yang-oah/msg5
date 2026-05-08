@@ -1,0 +1,25 @@
+# Binary IQ recordings — too large for git
+*.bin
+
+# Archives
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
+# Compiled docs (keep .md source, skip rendered)
+*.pdf
+
+# MATLAB autosave / temp
+*.asv
+*.m~
+*.mat
+slprj/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
