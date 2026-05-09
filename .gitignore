@@ -23,3 +23,10 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Pipeline runtime outputs
+*-pipeline.log
+*.log
+
+# Tool state
+.omx/
