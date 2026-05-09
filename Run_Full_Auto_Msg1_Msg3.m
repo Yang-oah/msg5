@@ -31,7 +31,7 @@ macLogCsv = '';
 outputDir = '';
 
 % 可选：只跑指定 preamble / seq。留空([])表示按照 MAC CSV 里的所有事件自动跑。
-targetPreambleIdx = [];
+targetPreambleIdx = [1];
 targetSeq = [];
 
 % 可选：若已有人跑过 Msg1 检测，可直接复用现成 CSV，跳过第一阶段。
@@ -69,12 +69,12 @@ forceAcceptOnlyHintTbs = false;
 msg3UserHints = struct( ...
     'tbs_bits', 56, ...
     'cs', 0, ...
-    'ncellid', 389, ...
-    'cshift_base', 1, ...
-    'seq_group', 0);
+    'ncellid', 153, ...
+    'cshift_base', 0, ...
+    'seq_group', 0);   % confirmed: SG=0 → corr=0.99; SG=3 was wrong
 
 % 只解前 N 条匹配任务。inf=全部。
-maxJobsToDecode = inf;
+maxJobsToDecode = 1;
 
 % 输出文件名
 msg1OutputCsvName = '';
@@ -90,16 +90,12 @@ saveMsg3ResultMat = false;  % 每候选的.mat调试包，仅深度调试时有�
 % === Msg1阶段只暴露这些“必要基础参数” ===
 rawFs = 30.72e6;
 
-% detFs = 15.36e6;
-% decim = 2;
-
-detFs = 30.72e6;
-decim = 1;
+detFs = 15.36e6;
+decim = 2;
 
 ue = struct();
 
-% ue.NULRB      = 50;
-ue.NULRB      = 100;
+ue.NULRB      = 50;   % 50=10MHz, 100=20MHz — see CLAUDE.md
 
 ue.DuplexMode = 'FDD';
 ue.NFrame     = 0;
@@ -107,16 +103,16 @@ ue.NSubframe  = 0;
 
 chs = struct();
 chs.Format         = 0;
-chs.SeqIdx         = 602;
-chs.CyclicShiftIdx = 8;
-chs.HighSpeed      = 0;
+chs.SeqIdx         = 96;
+chs.CyclicShiftIdx = 5;
+chs.HighSpeed      = 1;
 chs.FreqOffset     = 6;
 
 % 这几个是比较高层、稳定的Msg1控制旋钮
 msg1SpeedPreset = 'balanced';          % balanced | fast | ultra
 msg1BlindSearchProtection = 'light';   % off | light | strong
-msg1MinReliableHitScoreForMsg3 = 0.02;
-msg1SensitivityPreset = 'weak';      % normal | weak | ultra_weak
+msg1MinReliableHitScoreForMsg3 = 0.0002;
+msg1SensitivityPreset = 'normal';      % normal | weak | ultra_weak
 
 % Msg1 深层超参覆盖：auto 模式下会完整注入 PRACH_msg1_chunk_realign_opt.m
 % 留空=沿用 opt 内默认值；填值=覆盖 opt 默认值。
@@ -313,8 +309,6 @@ appendTextFile(pipelineLogPath, sprintf('\n[START] Msg3 batch decode\nbin=%s\nma
 printStatus(sprintf('[AUTO] 流水线日志: %s', pipelineLogPath));
 for ii = 1:numel(runIndices)
     rowIdx = runIndices(ii);
-    cfg = cfgCell{rowIdx};
-
     printStatus('------------------------------------------------------------');
     printStatus(sprintf('[AUTO][%d/%d] seq=%d, preamble=%d, match=%s, |dt|=%.6fs', ...
         ii, numel(runIndices), jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), ...
@@ -367,6 +361,10 @@ for ii = 1:numel(runIndices)
 
         for candIdx = 1:numel(cfgList)
             candCfg = cfgList{candIdx};
+            candCfg.prach_seqidx     = chs.SeqIdx;
+            candCfg.prach_highspeed  = chs.HighSpeed;
+            candCfg.prach_cshiftidx  = chs.CyclicShiftIdx;
+            candCfg.prach_freqoffset = chs.FreqOffset;
             logTag = sprintf('seq_%04d_pre_%02d_cand%02d', jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), candIdx);
             if saveMsg3ResultMat
                 msg3ResultMatPath = fullfile(msg3ResultDir, [logTag '.mat']);
@@ -995,7 +993,7 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
         jr.msg3_hint_ncellid = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'ncellid', NaN), ...
             toDoubleScalarIfPresent(macT, r, colMsg3HintNCellId, 0), 0, true);
         jr.msg3_hint_cshift_base = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'cshift_base', NaN), ...
-            toDoubleScalarIfPresent(macT, r, colMsg3HintCshiftBase, 1), 1, true);
+            toDoubleScalarIfPresent(macT, r, colMsg3HintCshiftBase, 0), 0, true);
         jr.msg3_hint_seq_group = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'seq_group', NaN), ...
             toDoubleScalarIfPresent(macT, r, colMsg3HintSeqGroup, 0), 0, true);
         jr.success_level = string(getSuccessText(macT, r, colSuccess));
@@ -1244,8 +1242,8 @@ function cfgList = buildMsg3BridgePolicyCfgs(baseCfg, policyCtx)
         cfg.approx_prach_sec_csv = policyCtx.msg1TimeSec;
         cfg.approx_prach_sec_iq = NaN;
         cfg.host_to_iq_time_bias_sec = 0;
-        cfg.msg3_delay_ms = 11;
-        cfg.msg3_rb_count = 1;
+        cfg.msg3_delay_ms = policyCtx.heuristicDelayMs;
+        cfg.msg3_rb_count = policyCtx.csvRbCount;
         cfg.interface_variant = "manual_like";
         cfg.bridge_policy_name = "manual_like_forced";
         cfg.bridge_reason_code = "manual_like_forced";
@@ -1255,7 +1253,7 @@ function cfgList = buildMsg3BridgePolicyCfgs(baseCfg, policyCtx)
 
     cfgList = {};
 
-    baseManualCfg = applyMsg3BridgeSettings(baseCfg, policyCtx.msg1TimeSec, policyCtx.targetFrame, policyCtx.targetSf, 11, 1, 0);
+    baseManualCfg = applyMsg3BridgeSettings(baseCfg, policyCtx.msg1TimeSec, policyCtx.targetFrame, policyCtx.targetSf, policyCtx.heuristicDelayMs, policyCtx.csvRbCount, 0);
     baseManualCfg.interface_variant = "manual_baseline";
     baseManualCfg.bridge_policy_name = "manual_compatible_baseline";
     baseManualCfg.bridge_reason_code = "seq_occurrence_primary";
@@ -1323,7 +1321,7 @@ function out = dedupeInterfaceCfgs(cfgList)
     seen = strings(0,1);
     for i = 1:numel(cfgList)
         cfg = cfgList{i};
-        key = sprintf('%s|%d|%d|%d|%d|%g', char(string(cfg.bridge_policy_name)), cfg.msg3_frame, cfg.msg3_sf, cfg.msg3_delay_ms, cfg.msg3_rb_count, cfgEffectiveMsg1Sec(cfg));
+        key = sprintf('%d|%d|%d|%d|%g', cfg.msg3_frame, cfg.msg3_sf, cfg.msg3_delay_ms, cfg.msg3_rb_count, cfgEffectiveMsg1Sec(cfg));
         if any(seen == string(key))
             continue;
         end

@@ -121,6 +121,12 @@ if exist('AUTO_CFG', 'var') && isstruct(AUTO_CFG)
             msg3_delay_ms = round(v);
         end
     end
+    if isfield(AUTO_CFG, 'msg3_delay_bias_ms')
+        v = double(AUTO_CFG.msg3_delay_bias_ms);
+        if isfinite(v)
+            msg3_delay_bias_ms = v;
+        end
+    end
     if isfield(AUTO_CFG, 'msg3_rb_start')
         v = double(AUTO_CFG.msg3_rb_start);
         if isfinite(v)
@@ -222,12 +228,15 @@ if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_hint_cs')
         msg3_hint_cs = round(v);
     end
 end
-msg3_hint_seq_group = 0;          % SIB2: ul_ReferenceSignalsPUSCH.groupAssignmentPUSCH = 0 (ΔSS / SeqGroup)
+msg3_hint_seq_group = 0;          % groupAssignmentPUSCH (ΔSS)
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_hint_seq_group')
+    v = double(AUTO_CFG.msg3_hint_seq_group);
+    if isfinite(v)
+        msg3_hint_seq_group = round(v);
+    end
+end
 
-% OAI日志(SIB2): ul_ReferenceSignalsPUSCH.cyclicShift=1 (MAC打印) -> n_DMRS_1=2 (PHY打印)
-% Msg3(RAR Grant): cyclic_shift_2_for_drms=0 -> n_DMRS_2=0
-% 默认仍保持当前自动链路已验证更稳的值=1；特殊case请通过AUTO_CFG显式覆盖
-msg3_hint_cshift_base = 1;        % n_DMRS_1 (base cyclic shift) for PUSCH DMRS
+msg3_hint_cshift_base = 0;        % n_DMRS_1 (base cyclic shift) — LTE spec default is 0
 if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_hint_cshift_base')
     v = double(AUTO_CFG.msg3_hint_cshift_base);
     if isfinite(v)
@@ -249,6 +258,12 @@ if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_accept_only_hint_tbs')
     msg3_accept_only_hint_tbs = logical(AUTO_CFG.msg3_accept_only_hint_tbs);
 end
 msg3_turbo_dec_its = 12;           % Turbo迭代次数，弱信号下适当增大
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_turbo_dec_its')
+    v = double(AUTO_CFG.msg3_turbo_dec_its);
+    if isfinite(v) && v >= 1
+        msg3_turbo_dec_its = round(v);
+    end
+end
 
 % 解码前CPE校正: DMRS相关高但CRC失败时，常见根因是残余公共相位误差
 msg3_cpe_comp_enable = true;
@@ -257,59 +272,15 @@ msg3_cpe_diag_print_limit = 6;
 msg3_rxeq_amp_diag_enable = true;   % 诊断: ltePUSCHDecode前打印rxEq幅度，排查LLR塌缩
 msg3_rxeq_amp_diag_limit = 40;      % 全流程最多打印条数，避免刷屏
 msg3_rv_fallback_enable = true;    % 首选RV=0，失败时可兜底0..3
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_rv_fallback_enable')
+    msg3_rv_fallback_enable = logical(AUTO_CFG.msg3_rv_fallback_enable);
+end
 if msg3_rv_fallback_enable
     msg3_decode_rv_candidates = unique([msg3_hint_rv_first, 0:3], 'stable');
 else
     msg3_decode_rv_candidates = msg3_hint_rv_first;
 end
 
-% [诊断] RNTI 扫描: 当前已确认仅 tc_rnti(0xC3F7) 正确，关闭RNTI遍历
-msg3_rnti_sweep_enable = false;
-msg3_rnti_sweep_full = false;
-msg3_rnti_sweep_corr_th = 0.60;        % 仅在 DMRS >= 该阈值时触发
-msg3_rnti_sweep_progress_step = 4096;  % 全扫时进度打印步长
-msg3_rnti_sweep_rv = msg3_hint_rv_first;
-msg3_rnti_sweep_tbs_candidates = msg3_hint_tbs_first;
-msg3_rnti_sweep_include_global_tbs = false; % true则并入主解码阶段的全部TBS候选
-msg3_rnti_sweep_turbo_its = 5;         % Turbo 迭代数(1/3/5)，越小越快但可能更难过CRC
-
-% [诊断/回退] NSubframe核验: DMRS可高但解扰可能因子帧设错而失败
-msg3_subframe_sanity_enable = true;
-msg3_subframe_sanity_only_on_fail = true;   % 仅在主流程失败时执行，避免增加正常路径耗时
-msg3_subframe_sanity_rv = msg3_hint_rv_first;
-msg3_subframe_sanity_tbs = msg3_hint_tbs_first;
-
-% [TODO] CRC终极裁判: 执行逻辑尚未实现，此参数块目前仅用于配置预留。
-% 注意: 将 enable 设为 true 不会触发任何实际搜索，参数只在banner里打印。
-msg3_crc_cfo_bruteforce_enable = false;  % 未实装，强制关闭避免误导
-msg3_crc_cfo_bruteforce_only_on_fail = true;
-msg3_crc_cfo_bruteforce_ncellid = 0;
-msg3_crc_cfo_bruteforce_rb_start = 2;
-msg3_crc_cfo_bruteforce_rb_count = 1;
-msg3_crc_cfo_bruteforce_cs = 0;
-msg3_crc_cfo_bruteforce_cshift = msg3_hint_cshift_base;
-msg3_crc_cfo_bruteforce_hopping_candidates = {'Off', 'Group'};
-msg3_crc_cfo_bruteforce_phy_hop_candidates = {'off'};
-msg3_crc_cfo_bruteforce_shortened_candidates = [0 1];
-msg3_crc_cfo_bruteforce_rv = 0;
-msg3_crc_cfo_bruteforce_tbs = 144;
-msg3_crc_cfo_bruteforce_delta_center = 1700;
-msg3_crc_cfo_bruteforce_delta_half = 260;
-msg3_crc_cfo_bruteforce_delta_step = 8;
-msg3_crc_cfo_bruteforce_cfo_min_hz = -3000;
-msg3_crc_cfo_bruteforce_cfo_max_hz = 3000;
-msg3_crc_cfo_bruteforce_cfo_step_hz = 100;
-msg3_crc_cfo_bruteforce_cfo_priority_hz = 700;    % 先从经验最优附近开始扫
-msg3_crc_cfo_bruteforce_max_decode_calls = 5000;
-msg3_crc_cfo_bruteforce_max_seconds = 240;
-msg3_crc_cfo_bruteforce_progress_step = 250;
-msg3_crc_cfo_fine_retry_enable = true;       % 粗扫失败后自动在最优邻域精扫
-msg3_crc_cfo_fine_retry_delta_half = 24;
-msg3_crc_cfo_fine_retry_delta_step = 1;
-msg3_crc_cfo_fine_retry_cfo_half_hz = 120;
-msg3_crc_cfo_fine_retry_cfo_step_hz = 5;
-msg3_crc_cfo_fine_retry_max_decode_calls = 6000;
-msg3_crc_cfo_fine_retry_max_seconds = 180;
 
 % [调试] CRC失败内容预览: 打印“未过CRC但已解出的bit流”前缀(仅用于诊断，不代表真实PDU)
 msg3_crc_fail_dump_enable = true;
@@ -321,6 +292,25 @@ msg3_search_half  = 2400;          % 覆盖约+0.1ms误差(约+1536样点)并留
 msg3_search_bias_det = 0;          % 以名义时刻为中心，不额外前移/后移
 msg3_rxdet_resample_guard = 800;   % 额外读入/重采样保护边界(samples@15.36MHz)，避免resample边缘瞬态污染靠边delta
 msg3_is_rar_grant = true;          % RAR授权Msg3: hopping可能实现差异，保留双模
+
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_search_half')
+    v = double(AUTO_CFG.msg3_search_half);
+    if isfinite(v) && v >= 0
+        msg3_search_half = round(v);
+    end
+end
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_search_bias_det')
+    v = double(AUTO_CFG.msg3_search_bias_det);
+    if isfinite(v)
+        msg3_search_bias_det = round(v);
+    end
+end
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_rxdet_resample_guard')
+    v = double(AUTO_CFG.msg3_rxdet_resample_guard);
+    if isfinite(v) && v >= 0
+        msg3_rxdet_resample_guard = round(v);
+    end
+end
 
 if msg3_is_rar_grant
     % RAR授权下不同实现对Hopping处理存在差异，默认并行尝试 Off/Group 避免错配
@@ -357,13 +347,19 @@ end
 
 % 首轮CRC失败后的自动救援: 固定delta/RB/CS，仅扩展NCellID重算DMRS并再解码
 msg3_rescue_enable = true;                  % 对高corr但CRC失败的case默认开启救援
-msg3_rescue_ncellid_candidates = 0:63;
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_rescue_enable')
+    msg3_rescue_enable = logical(AUTO_CFG.msg3_rescue_enable);
+end
+msg3_rescue_ncellid_candidates = unique([0:63, msg3_hint_ncellid]);
 msg3_rescue_top_hyp = 12;                     % 从首轮Top-K中选前N个结构候选做救援
 msg3_rescue_top_ncellid = 6;                  % 每个结构候选保留DMRS最强的N个NCellID
 msg3_rescue_min_dmrs_corr = 0.10;             % 首轮DMRS太低时不触发救援
 
 % 定向CFO补救: 锁定Msg3目标结构(RB=2,CS=0,NCellID=0)，联扫频偏+小范围delta
 msg3_cfo_rescue_enable = true;
+if auto_mode_enabled && isfield(AUTO_CFG, 'msg3_cfo_rescue_enable')
+    msg3_cfo_rescue_enable = logical(AUTO_CFG.msg3_cfo_rescue_enable);
+end
 msg3_cfo_hz_coarse = -8000:250:8000;
 msg3_cfo_hz_fine = -300:50:300;
 msg3_cfo_delta_half = 300;
@@ -430,7 +426,8 @@ msg3_cfo_refine2_warn_diff_hz = 200;            % refine2前后CFO差值告警�
 msg3_rar_lock_enable = true;
 if msg3_rar_lock_enable
     msg3_rb_start_candidates = msg3_hint_rb_start;
-    msg3_rb_count_candidates = unique([msg3_rb_count, 1, 2, 3, 4, 5, 6], 'stable');
+    % RAR-lock 模式下 rb_count 已知，仅搜索该值，不展开为 1~6
+    msg3_rb_count_candidates = msg3_rb_count;
     msg3_cs_candidates = msg3_hint_cs;
     % 保留一个极小的fallback，便于验证 cyclic shift 映射是否一致
     msg3_base_cshift_candidates = unique([msg3_hint_cshift_base, 0], 'stable');
@@ -441,20 +438,47 @@ else
 end
 
 
-% NCellID 搜索策略: 为排除“DMRS对齐但CRC失败”的ID歧义，默认扩到0:63
-ncellid_lock = [0];  % 若需强锁PCI=0可改为 [0]
-if isempty(ncellid_lock)
-    ncellid_candidates = 0:63;
+% NCellID 搜索策略: 优先使用 AUTO_CFG 注入的 msg3_hint_ncellid
+if auto_mode_enabled && isfinite(msg3_hint_ncellid) && msg3_hint_ncellid > 0
+    ncellid_candidates = msg3_hint_ncellid;
 else
-    ncellid_candidates = unique(ncellid_lock(:).');
-    msg3_hint_ncellid = ncellid_candidates(1);
+    ncellid_candidates = 0:63;
 end
 
-% ★ v7: 扩大 PRACH 参数候选范围
-prach_seqidx_candidates       = 0:15;   % (原0:10)
-zeroCorrelationZoneConfig_log = 1;
-prach_cshiftidx_candidates    = unique([0:7, zeroCorrelationZoneConfig_log, zeroCorrelationZoneConfig_log + 1]);
-prach_freqoffset_candidates   = 0:8;    % (原0:5)
+% ★ v7: PRACH 参数候选范围 — 优先使用 AUTO_CFG 注入的已知值
+prach_seqidx_known     = NaN;
+prach_highspeed_known  = NaN;
+prach_cshiftidx_known  = NaN;
+prach_freqoffset_known = NaN;
+if auto_mode_enabled
+    if isfield(AUTO_CFG, 'prach_seqidx') && isfinite(double(AUTO_CFG.prach_seqidx))
+        prach_seqidx_known = round(double(AUTO_CFG.prach_seqidx));
+    end
+    if isfield(AUTO_CFG, 'prach_highspeed') && isfinite(double(AUTO_CFG.prach_highspeed))
+        prach_highspeed_known = round(double(AUTO_CFG.prach_highspeed));
+    end
+    if isfield(AUTO_CFG, 'prach_cshiftidx') && isfinite(double(AUTO_CFG.prach_cshiftidx))
+        prach_cshiftidx_known = round(double(AUTO_CFG.prach_cshiftidx));
+    end
+    if isfield(AUTO_CFG, 'prach_freqoffset') && isfinite(double(AUTO_CFG.prach_freqoffset))
+        prach_freqoffset_known = round(double(AUTO_CFG.prach_freqoffset));
+    end
+end
+if isfinite(prach_seqidx_known)
+    prach_seqidx_candidates = prach_seqidx_known;
+else
+    prach_seqidx_candidates = 0:15;
+end
+if isfinite(prach_cshiftidx_known)
+    prach_cshiftidx_candidates = prach_cshiftidx_known;
+else
+    prach_cshiftidx_candidates = unique([0:7, 1, 2]);   % fallback includes common zeroCorrelationZoneConfig values
+end
+if isfinite(prach_freqoffset_known)
+    prach_freqoffset_candidates = prach_freqoffset_known;
+else
+    prach_freqoffset_candidates = 0:8;
+end
 
 fprintf('============================================================\n');
 fprintf('  LTE Msg3 定向狙击解码 (v7 全面修正版)\n');
@@ -492,28 +516,27 @@ if msg3_cfo_rescue_enable
     fprintf('  Msg3 CFO扩展: edge=%d (margin=%dHz, span=±%dHz, step=%dHz)\n', ...
         msg3_cfo_expand_if_edge, msg3_cfo_edge_margin_hz, msg3_cfo_hz_expand_span, msg3_cfo_hz_expand_step);
 end
-fprintf('  Msg3 RNTI扫: enable=%d, full=%d, RV=%d, TBS个数=%d\n', ...
-    msg3_rnti_sweep_enable, msg3_rnti_sweep_full, msg3_rnti_sweep_rv, numel(msg3_rnti_sweep_tbs_candidates));
-fprintf('  Msg3 NSubframe核验: enable=%d, only_on_fail=%d, RV=%d, TBS=%d\n', ...
-    msg3_subframe_sanity_enable, msg3_subframe_sanity_only_on_fail, msg3_subframe_sanity_rv, msg3_subframe_sanity_tbs);
 fprintf('  Msg3 LCID硬门限: enable=%d, expected=%d (0=仅诊断,不拦截)\n', ...
     msg3_lcid_hard_gate_enable, msg3_expected_lcid);
 fprintf('  Msg1双锚点评估: enable=%d, bias候选=[%s], tie_margin=%.3f\n', ...
     msg1_dual_anchor_enable, strtrim(sprintf('%+.4f ', msg1_dual_anchor_bias_candidates)), msg1_dual_anchor_score_tie_margin);
-fprintf('  Msg3 CRC-CFO地毯搜索: enable=%d, only_on_fail=%d, truth=[NCellID=%d RB=%d:%d CS=%d CShift=%d RV=%d TBS=%d], delta=%+d±%d(step=%d), CFO=[%+d:%d:%+d], 预算=%d/%ds\n', ...
-    msg3_crc_cfo_bruteforce_enable, msg3_crc_cfo_bruteforce_only_on_fail, ...
-    msg3_crc_cfo_bruteforce_ncellid, msg3_crc_cfo_bruteforce_rb_start, ...
-    msg3_crc_cfo_bruteforce_rb_start + msg3_crc_cfo_bruteforce_rb_count - 1, ...
-    msg3_crc_cfo_bruteforce_cs, msg3_crc_cfo_bruteforce_cshift, ...
-    msg3_crc_cfo_bruteforce_rv, msg3_crc_cfo_bruteforce_tbs, ...
-    msg3_crc_cfo_bruteforce_delta_center, msg3_crc_cfo_bruteforce_delta_half, msg3_crc_cfo_bruteforce_delta_step, ...
-    msg3_crc_cfo_bruteforce_cfo_min_hz, msg3_crc_cfo_bruteforce_cfo_step_hz, msg3_crc_cfo_bruteforce_cfo_max_hz, ...
-    msg3_crc_cfo_bruteforce_max_decode_calls, msg3_crc_cfo_bruteforce_max_seconds);
-fprintf('  Msg3 CRC-CFO精扫重试: enable=%d, delta=±%d(step=%d), CFO=±%dHz(step=%d), 预算=%d/%ds\n', ...
-    msg3_crc_cfo_fine_retry_enable, msg3_crc_cfo_fine_retry_delta_half, msg3_crc_cfo_fine_retry_delta_step, ...
-    msg3_crc_cfo_fine_retry_cfo_half_hz, msg3_crc_cfo_fine_retry_cfo_step_hz, ...
-    msg3_crc_cfo_fine_retry_max_decode_calls, msg3_crc_cfo_fine_retry_max_seconds);
 fprintf('============================================================\n\n');
+
+%% ========================= [CFG DUMP] 本次解码生效参数一览 =========================
+fprintf('--- [CFG] 本次解码生效参数 ---\n');
+hs_disp = prach_highspeed_known;
+if ~isfinite(hs_disp), hs_disp = 0; end
+fprintf('  Msg1  : anchor=%.6fs  preamble=%d  PRACH=[SeqIdx=%d CShiftIdx=%d FreqOff=%d HighSpeed=%d]\n', ...
+    approx_prach_sec, preamble_idx, ...
+    prach_seqidx_candidates(1), prach_cshiftidx_candidates(1), prach_freqoffset_candidates(1), ...
+    hs_disp);
+fprintf('  Msg3  : frame=%d sf=%d  RB=[%d,+%d)  delay=%.3fms  TA_cmd=%d\n', ...
+    msg3_frame, msg3_sf, msg3_rb_start, msg3_rb_count, msg3_delay_ms + msg3_delay_bias_ms, timing_offset_cmd);
+fprintf('  Hints : NCellID=%d  TBS=%d  CS=%d  CShift=%d  SeqGroup=%d  RNTI=0x%04X\n', ...
+    msg3_hint_ncellid, msg3_hint_tbs_first, msg3_hint_cs, msg3_hint_cshift_base, msg3_hint_seq_group, tc_rnti);
+fprintf('  Search: NCellID_cands=[%s]  RB_count_cands=[%s]  delta=±%d\n', ...
+    num2str(ncellid_candidates(:).'), num2str(msg3_rb_count_candidates(:).'), msg3_search_half);
+fprintf('---\n\n');
 
 %% ========================= 2. float32 IQ 格式自检 =========================
 fprintf('--- [v7新增] float32 格式自检 ---\n');
@@ -570,7 +593,7 @@ for ai = 1:numel(anchor_bias_candidates)
     cand = runMsg1MfCandidateSearch( ...
         binFile, rawFs, detFs, decim, sf_det, preamble_idx, ...
         prach_seqidx_candidates, prach_cshiftidx_candidates, prach_freqoffset_candidates, ...
-        approx_try, msg1_anchor_seed_sec, bias_try, msg3_nulrb);
+        approx_try, msg1_anchor_seed_sec, bias_try, msg3_nulrb, prach_highspeed_known);
 
     fprintf('  [锚点评估#%d] bias=%+0.4fs, approx=%.6fs, MF=%.4f, anchor=%.6fs, src=%s\n', ...
         ai, bias_try, cand.approx_prach_sec, cand.best_score, cand.msg1_anchor_det0/detFs, cand.msg1_anchor_src);
@@ -1283,8 +1306,9 @@ end
 cs_candidates = msg3_cs_candidates(:).';
 base_cshift_candidates = msg3_base_cshift_candidates(:).';
 hopping_candidates = msg3_hopping_candidates;
+nsf_candidates = 0:9;   % sweep all subframes — correct NSubframe affects DMRS cyclic-shift hopping (n_PN)
 total_cfg = numel(ncellid_candidates) * nnz(valid_rb_cfg) * numel(cs_candidates) * numel(base_cshift_candidates) * ...
-            numel(hopping_candidates);
+            numel(hopping_candidates) * numel(nsf_candidates);
 if total_cfg == 0
     error('没有可用的RB配置可供盲搜，请检查候选参数。');
 end
@@ -1292,7 +1316,7 @@ cfg_idx = 0;
 t_cfg   = tic;
 hyp = struct('corr',{}, 'adj',{}, 'k',{}, 'delta',{}, 'cs',{}, ...
              'cshift_base',{}, 'rb_start',{}, 'rb_count',{}, 'ncellid',{}, ...
-             'hopping',{}, 'phy_hop',{}, 'is',{}, 'irb',{}, 'iphy',{});
+             'hopping',{}, 'phy_hop',{}, 'is',{}, 'irb',{}, 'iphy',{}, 'nsf',{});
 
 for hop_i = 1:numel(hopping_candidates)
     hopping_try = hopping_candidates{hop_i};
@@ -1313,8 +1337,10 @@ for hop_i = 1:numel(hopping_candidates)
                         ue_m3.CyclicShift = cshift_base;
                         chs_m3.CyclicShift = cshift_base;
                         for cs = cs_candidates
-                            cfg_idx = cfg_idx + 1;
                             chs_m3.DynCyclicShift = cs;
+                            for nsf = nsf_candidates
+                            cfg_idx = cfg_idx + 1;
+                            ue_m3.NSubframe = nsf;
                             dmrsRef  = ltePUSCHDRS(ue_m3, chs_m3);
                             current_curve = zeros(1, n_delta);
 
@@ -1380,7 +1406,8 @@ for hop_i = 1:numel(hopping_candidates)
                                     'phy_hop',  phy_hop_try, ...
                                     'is',       is, ...
                                     'irb',      irb, ...
-                                    'iphy',     iphy);
+                                    'iphy',     iphy, ...
+                                    'nsf',      nsf);
                             end
 
                             if mod(cfg_idx, max(1, round(total_cfg/10))) == 0 || cfg_idx == total_cfg
@@ -1389,6 +1416,7 @@ for hop_i = 1:numel(hopping_candidates)
                                 fprintf('  DMRS盲搜进度: %d/%d (%.1f%%), 用时 %.1fs, 预计剩余 %.1fs\n', ...
                                     cfg_idx, total_cfg, 100*cfg_idx/total_cfg, elapsed, eta);
                             end
+                            end   % nsf
                         end
                     end
                 end
@@ -1435,6 +1463,7 @@ best_ue_m3.NCellID = best_ncellid;
 best_ue_m3.Hopping = lead.hopping;
 best_ue_m3.SeqGroup = msg3_hint_seq_group;
 best_ue_m3.CyclicShift = best_cshift_base;
+best_ue_m3.NSubframe = lead.nsf;   % use swept NSubframe — affects DMRS cyclic-shift hopping (n_PN)
 best_chs_m3 = chs_m3;
 best_chs_m3.PRBSet = buildMsg3PrbSet(best_rb_start, best_rb_count, best_ue_m3.NULRB, best_phy_hop);
 best_chs_m3.DynCyclicShift = best_cs;
@@ -1673,6 +1702,7 @@ if msg3_cfo_refine2_enable && ~isempty(hyp_decode)
                     ue_tmp.Hopping = h.hopping;
                     ue_tmp.SeqGroup = msg3_hint_seq_group;
                     ue_tmp.CyclicShift = h.cshift_base;
+                    ue_tmp.NSubframe = h.nsf;   % restore swept NSubframe for this hypothesis
                     chs_tmp = chs_m3;
                     chs_tmp.PRBSet = buildMsg3PrbSet(h.rb_start, h.rb_count, ue_tmp.NULRB, h.phy_hop);
                     chs_tmp.CyclicShift = h.cshift_base;
@@ -1754,6 +1784,7 @@ if msg3_cfo_refine2_enable && ~isempty(hyp_decode)
                 best_ue_m3.Hopping = lead.hopping;
                 best_ue_m3.SeqGroup = msg3_hint_seq_group;
                 best_ue_m3.CyclicShift = best_cshift_base;
+                best_ue_m3.NSubframe = lead.nsf;   % use swept NSubframe
                 best_chs_m3 = chs_m3;
                 best_chs_m3.PRBSet = buildMsg3PrbSet(best_rb_start, best_rb_count, best_ue_m3.NULRB, best_phy_hop);
                 best_chs_m3.DynCyclicShift = best_cs;
@@ -1808,8 +1839,8 @@ end
 fprintf('  Top-%d DMRS候选 (按加权分数排序):\n', min(5, n_hyp_decode));
 for ii = 1:min(5, n_hyp_decode)
     h = hyp_decode(ii);
-    fprintf('    #%d corr=%.4f adj=%.4f delta=%+d NCellID=%d RB=[%d:%d] CS=%d CShift=%d Hopping=%s PhyHop=%s\n', ...
-        ii, h.corr, h.adj, h.delta, h.ncellid, h.rb_start, h.rb_start + h.rb_count - 1, h.cs, h.cshift_base, h.hopping, h.phy_hop);
+    fprintf('    #%d corr=%.4f adj=%.4f delta=%+d NCellID=%d RB=[%d:%d] CS=%d CShift=%d NSF=%d Hopping=%s PhyHop=%s\n', ...
+        ii, h.corr, h.adj, h.delta, h.ncellid, h.rb_start, h.rb_start + h.rb_count - 1, h.cs, h.cshift_base, h.nsf, h.hopping, h.phy_hop);
 end
 
 hint_mask_decode = ([hyp_decode.ncellid] == msg3_hint_ncellid) & ...
@@ -1969,6 +2000,7 @@ for h_idx = 1:numel(hyp_decode)
     ue_try.Hopping = h.hopping;
     ue_try.SeqGroup = msg3_hint_seq_group;
     ue_try.CyclicShift = h.cshift_base;
+    ue_try.NSubframe = h.nsf;
     chs_try  = chs_m3;
     chs_try.PRBSet = buildMsg3PrbSet(h.rb_start, h.rb_count, ue_try.NULRB, h.phy_hop);
     chs_try.CyclicShift = h.cshift_base;
@@ -2163,7 +2195,7 @@ if ~decode_ok && msg3_rescue_enable && numel(ncellid_candidates) == 1 && best_co
         fprintf('  [救援] 首轮CRC失败，触发扩展NCellID救援 (%d个NCellID)...\n', numel(ncellid_rescue));
 
         rescue_hyp = struct('corr',{}, 'k',{}, 'delta',{}, 'cs',{}, 'cshift_base',{}, ...
-                    'rb_start',{}, 'rb_count',{}, 'ncellid',{}, 'hopping',{}, 'phy_hop',{}, 'is',{}, 'irb',{}, 'iphy',{});
+                    'rb_start',{}, 'rb_count',{}, 'ncellid',{}, 'hopping',{}, 'phy_hop',{}, 'is',{}, 'irb',{}, 'iphy',{}, 'nsf',{});
         n_seed = min(msg3_rescue_top_hyp, numel(hyp_decode));
 
         for hs = 1:n_seed
@@ -2181,6 +2213,7 @@ if ~decode_ok && msg3_rescue_enable && numel(ncellid_candidates) == 1 && best_co
             ue_seed.Hopping = h0.hopping;
             ue_seed.SeqGroup = msg3_hint_seq_group;
             ue_seed.CyclicShift = h0.cshift_base;
+            ue_seed.NSubframe = h0.nsf;
             chs_seed = chs_m3;
             chs_seed.PRBSet = buildMsg3PrbSet(h0.rb_start, h0.rb_count, ue_seed.NULRB, h0.phy_hop);
             chs_seed.CyclicShift = h0.cshift_base;
@@ -2213,7 +2246,8 @@ if ~decode_ok && msg3_rescue_enable && numel(ncellid_candidates) == 1 && best_co
                     'phy_hop',  h0.phy_hop, ...
                     'is',       h0.is, ...
                     'irb',      h0.irb, ...
-                    'iphy',     h0.iphy);
+                    'iphy',     h0.iphy, ...
+                    'nsf',      h0.nsf);
             end
         end
 
@@ -2236,6 +2270,7 @@ if ~decode_ok && msg3_rescue_enable && numel(ncellid_candidates) == 1 && best_co
                 ue_try.Hopping = h.hopping;
                 ue_try.SeqGroup = msg3_hint_seq_group;
                 ue_try.CyclicShift = h.cshift_base;
+                ue_try.NSubframe = h.nsf;
                 chs_try = chs_m3;
                 chs_try.PRBSet = buildMsg3PrbSet(h.rb_start, h.rb_count, ue_try.NULRB, h.phy_hop);
                 chs_try.CyclicShift = h.cshift_base;
@@ -2373,6 +2408,7 @@ if ~decode_ok && msg3_cfo_rescue_enable
     ue_cfo = ue_m3;
     ue_cfo.NCellID = best_ncellid;
     ue_cfo.SeqGroup = msg3_hint_seq_group;
+    ue_cfo.NSubframe = best_ue_m3.NSubframe;   % carry best swept NSubframe into CFO rescue
     chs_cfo = chs_m3;
     chs_cfo.PRBSet = buildMsg3PrbSet(best_rb_start, best_rb_count, ue_cfo.NULRB, best_phy_hop);
     chs_cfo.DynCyclicShift = best_cs;
@@ -2842,7 +2878,7 @@ end
 function cand = runMsg1MfCandidateSearch( ...
     binFile, rawFs, detFs, decim, sf_det, preamble_idx, ...
     prach_seqidx_candidates, prach_cshiftidx_candidates, prach_freqoffset_candidates, ...
-    approx_prach_sec, approx_prach_sec_csv, bias_sec, nUlRb)
+    approx_prach_sec, approx_prach_sec_csv, bias_sec, nUlRb, highspeed_known)
 
 approx_prach_raw = round(approx_prach_sec * rawFs);
 mf_radius_raw    = round(0.8 * rawFs);
@@ -2860,16 +2896,22 @@ diag_r = min(length(xDet_mf), approx_local_det + diag_half_det);
 xDet_diag = xDet_mf(diag_l:diag_r);
 diag_start_det0 = floor(mf_raw_start/decim) + (diag_l - 1);
 
+hs_for_diag = 0;
+if nargin >= 14 && isfinite(highspeed_known), hs_for_diag = highspeed_known; end
 [prach_cfg_best, prach_diag_top] = quickPrachParamSearch( ...
     xDet_diag, ue_p, preamble_idx, ...
     prach_seqidx_candidates, prach_cshiftidx_candidates, prach_freqoffset_candidates, ...
-    diag_start_det0, detFs);
+    diag_start_det0, detFs, hs_for_diag);
 
+hs = 0;
+if nargin >= 14 && isfinite(highspeed_known)
+    hs = round(highspeed_known);
+end
 chs_p = struct('Format',0, ...
                'SeqIdx',        prach_cfg_best.SeqIdx, ...
                'PreambleIdx',   preamble_idx, ...
                'CyclicShiftIdx',prach_cfg_best.CyclicShiftIdx, ...
-               'HighSpeed',     0, ...
+               'HighSpeed',     hs, ...
                'FreqOffset',    prach_cfg_best.FreqOffset);
 
 ref  = ltePRACH(ue_p, chs_p);
