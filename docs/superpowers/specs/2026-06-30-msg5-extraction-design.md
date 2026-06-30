@@ -100,9 +100,16 @@ delayMs_msg5 = mod(msg5_frame - msg1_frame, 1024) * 10
 startSample  = Msg1_IQ_anchor + delayMs_msg5 * sf_det - TA_advance + bias
 ```
 
-The UE keeps its RAR-assigned TA, so the same `taCmd` correction applies. SFN
-wrap is handled by the `mod 1024` term. This is the only genuinely new arithmetic;
-it gets its own unit test.
+SFN wrap is handled by the `mod 1024` term. This is the only genuinely new
+arithmetic; it gets its own unit test.
+
+**TA over the Msg1->Msg5 gap (review refinement):** Msg5 uses the UE's
+*cumulative* timing advance, not just the RAR `taCmd`. If a Timing-Advance-Command
+MAC CE was sent between Msg3 and Msg5, the RAR TA alone is stale. Policy:
+- if the log exposes a cumulative/updated TA for the event, use it;
+- otherwise reuse the RAR `taCmd` and rely on the **widened delta search window**
+  to absorb residual TA drift (the Msg1->Msg5 gap is short, so drift is small).
+This keeps Msg1-anchoring reliable without requiring a TA-update feed in v1.
 
 ## CSV schema + pcap extractor extension
 
@@ -161,8 +168,13 @@ symptom), so each is handled as an explicit search axis:
 
 - **`dynCyclicShift` (n_DMRS_2):** comes from DCI-0, not the RAR. If the log does
   not provide it, sweep 0-7 in the Msg5 candidate builder.
-- **Frequency hopping (`chs.Hopping`):** if OAI enables PUSCH hopping for Msg5,
-  `phyHop='Off'` fails. Read it from config/log; if unknown, try both.
+- **Frequency hopping (`chs.Hopping`) (review refinement):** if OAI enables PUSCH
+  frequency hopping for Msg5, `phyHop='Off'` fails — and simply toggling it on is
+  NOT sufficient. Real hopping needs additional fields (`PUSCHHoppingOffset`,
+  sub-band count/`NSBHop`) and per-slot PRB handling that `makeMsg3Candidate` does
+  not set today. v1 assumes hopping disabled (the common OAI default for
+  Msg3/Msg5) and confirms this against the real OAI config; wiring the full
+  hopping path is a follow-up if the capture shows hopping enabled.
 - **Larger TBS:** raise `cfg.decode.maxTbs` for Msg5 so a correct larger payload
   is not rejected by the sanity gate.
 
