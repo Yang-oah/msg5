@@ -3,12 +3,12 @@
 %   直接运行本脚本
 % 执行链：
 %   Run_Full_Auto_Msg1_Msg3.m
-%     -> PRACH_msg1_chunk_realign_opt.m
-%     -> Auto_Decode_Msg3.m
+%     -> PRACH_msg1_detect_for_msg3.m
+%     -> decodeMsg3ManualConfig (函数式 Msg3 解码器)
 % 一键流水线：
-%   1) 先跑 PRACH_msg1_chunk_realign_opt.m 生成 Msg1 检测结果
+%   1) 先跑 PRACH_msg1_detect_for_msg3.m 生成 Msg1 检测结果
 %   2) 用 MAC CSV 先验(seq / preamble / msg3资源 / timing_offset) 与 Msg1 结果做匹配
-%   3) 逐条调用 Auto_Decode_Msg3.m 批量解码 Msg3
+%   3) 逐条调用 decodeMsg3ManualConfig 批量解码 Msg3
 %
 % 折中原则：
 % - 对外只暴露“文件路径 + 少量必要LTE参数 + 少量门限”。
@@ -21,118 +21,160 @@ this_script = mfilename('fullpath');
 scriptDir = fileparts(this_script);
 if ~isempty(scriptDir)
     addpath(scriptDir);
+    addpath(fullfile(scriptDir, 'msg1'));
+    addpath(fullfile(scriptDir, 'msg3'));
+    addpath(fullfile(scriptDir, 'msg5'));
+    addpath(fullfile(scriptDir, 'utils'));
+    addpath(fullfile(scriptDir, 'diag'));
 end
 
-%% =========================
-% 1) 用户输入区
-% =========================
-binFile = '';
-macLogCsv = '';
-outputDir = '';
+%% ===================== USER CONFIG =====================
 
-% 可选：只跑指定 preamble / seq。留空([])表示按照 MAC CSV 里的所有事件自动跑。
-targetPreambleIdx = [1];
-targetSeq = [];
+% ---- [A] Files ----
+% Path to the float32 IQ binary capture (8 bytes/sample, interleaved I/Q).
+% Leave macLogCsv='' to auto-detect a single CSV next to the .bin, or
+% to trigger the template-writer when no MAC CSV is found.
+% Leave outputDir='' to write all outputs next to the .bin.
+% binFile = 'E:\卫星检查\0430\1\1-0430-UL-829.2M-20M-30.72-10db-1-1_20260430_151643_007720.bin';
+% binFile = 'E:\0326\3\3-0326-oai-uL-2565M-20db-1-1_20260326_151059_648459.bin';
+binFile    = 'E:\0326\4\4-0326-oai-uL-2565M-20db-1-1_20260326_151304_029050.bin';
+macLogCsv  = '';   % '' = auto-detect / trigger template writer
+outputDir  = '';   % '' = same folder as binFile
 
-% 可选：若已有人跑过 Msg1 检测，可直接复用现成 CSV，跳过第一阶段。
-reuseExistingMsg1Csv = false;
-existingMsg1Csv = '';
-
-% 自动模式：若目标 Msg1 CSV 已存在，则直接跳过 Msg1 检测
-autoSkipMsg1WhenCsvExists = true;
-
-% 控制台降噪：详细日志写文件，屏幕只留摘要
-quietMsg1Console = true;
-quietMsg3Console = true;
-
-% Host日志时间 -> IQ时间的固定偏差(秒)。
-hostToIqTimeBiasSec = 0;
-
-% Msg1脚本内部仍有此参数，这里仅透传给检测阶段
-maxPrachTimeErrSec = 0.35;
-
-% 若同一 preamble 在时间窗内没有“可靠Msg1候选”，是否允许退化使用弱候选继续跑 Msg3
-allowWeakMsg1Fallback = true;
-
-% 同一 preamble 重复出现时，最多为每个 seq 保留多少个 Msg1 候选，并轮流试探
-maxMsg1CandidatesPerSeq = 3;
-
-% 兼容旧手工成功路径(调试开关): 如需强制完全按手工默认方式喂Msg3，可手动改为true。
-% 默认关闭，因为在当前样本集上它会压坏一部分原本可解样本。
-manualLikeMsg3Mode = false;
-
-% Msg3 默认不强锁 TBS=hint，避免自动批跑时过度保守
-forceAcceptOnlyHintTbs = false;
-
-% Msg3 基站/测发先验参数：这里应优先由用户显式填写。
-% 若设为 [] / NaN，则 buildDecodeJobs 会尝试从 MAC CSV 兜底提取；否则以这里为准。
-msg3UserHints = struct( ...
-    'tbs_bits', 56, ...
-    'cs', 0, ...
-    'ncellid', 153, ...
-    'cshift_base', 0, ...
-    'seq_group', 0);   % confirmed: SG=0 → corr=0.99; SG=3 was wrong
-
-% 只解前 N 条匹配任务。inf=全部。
-maxJobsToDecode = 1;
-
-% 输出文件名
-msg1OutputCsvName = '';
-jobsCsvName = 'auto_msg3_jobs.csv';
-summaryCsvName = 'auto_msg3_summary.csv';
-pipelineLogName = 'pipeline.log';
-msg3ResultDirName = 'msg3_results';
-
-% 输出裁剪：关掉不需要的文件，减少文件夹杂物
-saveJobsCsv      = false;  % jobs中间表，汇总里已有等效信息，通常不需要
-saveMsg3ResultMat = false;  % 每候选的.mat调试包，仅深度调试时有用
-
-% === Msg1阶段只暴露这些“必要基础参数” ===
-rawFs = 30.72e6;
-
-detFs = 15.36e6;
-decim = 2;
-
-ue = struct();
-
-ue.NULRB      = 50;   % 50=10MHz, 100=20MHz — see CLAUDE.md
-
+% ---- [B] Radio / sampling (must match the capture) ----
+% rawFs: actual ADC sample rate of the .bin file.
+% detFs: rate used for PRACH detection (set equal to rawFs when decim=1).
+% decim: integer decimation rawFs/detFs applied before detection.
+% ue.NULRB: 50=10 MHz, 100=20 MHz.  detFs must match ltePRACHInfo output.
+rawFs         = 30.72e6;    % capture ADC rate (Hz)
+detFs         = 15.36e6;    % detection rate   (Hz); NULRB=50 -> 15.36e6
+decim         = 2;          % rawFs / detFs
+ue            = struct();
+ue.NULRB      = 50;         % 50=10 MHz, 100=20 MHz
 ue.DuplexMode = 'FDD';
 ue.NFrame     = 0;
 ue.NSubframe  = 0;
 
-chs = struct();
-chs.Format         = 0;
-chs.SeqIdx         = 96;
-chs.CyclicShiftIdx = 5;
-chs.HighSpeed      = 1;
-chs.FreqOffset     = 6;
+% ---- [C] PRACH params (from eNB SIB2) ----
+% These must match the eNB's SIB2 broadcast exactly.
+chs                = struct();
+chs.Format         = 0;     % PRACH format: 0-3
+chs.SeqIdx         = 0;     % rootSequenceIndex from SIB2
+chs.CyclicShiftIdx = 1;     % zeroCorrelationZoneConfig from SIB2
+chs.HighSpeed      = 0;     % 0=normal, 1=high-speed restricted set
+chs.FreqOffset     = 2;     % prach-FrequencyOffset from SIB2
 
-% 这几个是比较高层、稳定的Msg1控制旋钮
-msg1SpeedPreset = 'balanced';          % balanced | fast | ultra
-msg1BlindSearchProtection = 'light';   % off | light | strong
-msg1MinReliableHitScoreForMsg3 = 0.0002;
-msg1SensitivityPreset = 'normal';      % normal | weak | ultra_weak
+% ---- [D] Msg1 detection ----
+% msg1SensitivityPreset: 'normal' (peakThresh=0.010) | 'weak' (0.002) | 'ultra_weak' (0.0005)
+% msg1MinReliableHitScoreForMsg3: floor for “reliable” flag; raised to >= peakThresh internally.
+% msg1OptOverrides: leave as struct() to use defaults; set fields to override.
+%   Example: msg1OptOverrides.peakThresh = 5e-3;
+%            msg1OptOverrides.peakThreshMode = 'fixed';
+%            msg1OptOverrides.peakThreshSigma = 8.0;
+%            msg1OptOverrides.detectStartSec = 3.0;
+%            msg1OptOverrides.detectEndSec   = 10.0;
+%            msg1OptOverrides.refineCfg.enable = false;
+msg1SensitivityPreset          = 'normal';  % normal | weak | ultra_weak
+msg1MinReliableHitScoreForMsg3 = 0.001;     % floor; raised to >= peakThresh internally
+msg1OptOverrides               = struct();  % leave empty to use script defaults
 
-% Msg1 深层超参覆盖：auto 模式下会完整注入 PRACH_msg1_chunk_realign_opt.m
-% 留空=沿用 opt 内默认值；填值=覆盖 opt 默认值。
-% 常用示例：
-%   msg1OptOverrides.localWinMs = 4.0;
-%   msg1OptOverrides.stepMs = 1.0;
-%   msg1OptOverrides.dupThreshMs = 1.5;
-%   msg1OptOverrides.hitScoreMin = 5e-4;
-%   msg1OptOverrides.timingMinAdoptScore = 5e-4;
-%   msg1OptOverrides.timingMinLockScore = 1e-3;
-%   msg1OptOverrides.lockScoreThresh = 1e-3;
-msg1OptOverrides = struct();
+% ---- [E] Msg3 decode hints (from eNB PHY/RRC config) ----
+% Set NaN for any field the pipeline should auto-extract from the MAC CSV.
+% tbs_bits : transport block size in bits (NaN = sweep all 27 ITBS values)
+% cs       : cyclic_shift_2_for_drms (n_DMRS_2)
+% ncellid  : physCellId
+% cshift_base : n_DMRS_1 (base cyclic shift)
+% seq_group   : groupAssignmentPUSCH
+% Column meanings for the MAC CSV template are documented in CLAUDE.md config section [E].
+% Keep these as NaN for PCAP-driven runs so every bin uses that bin's own
+% generated CSV/SIB2 values. Put finite numbers here only for deliberate
+% manual override/debugging.
+% msg3UserHints = struct('tbs_bits',56,'cs',0,'ncellid',153,'cshift_base',0,'seq_group',0);
+msg3UserHints = struct( ...
+    'tbs_bits',   NaN, ...  % NaN = derive per row from CSV/MCS when present
+    'cs',         NaN, ...
+    'ncellid',    NaN, ...
+    'cshift_base',NaN, ...
+    'seq_group',  NaN);
+% msg3OptOverrides: leave as struct() to use defaults; set fields to override buildMsg3ManualConfig.
+% Msg3 is QPSK with a fixed TBS=144 (confirmed: preamble=38 decodes as QPSK/144
+% and fails under 16QAM). TBS is a single fixed value, no sweep.
+% Diagnostic conclusion: seqs 3-10 fail CRC at corr~0.99 under every RNTI/nsf/rv
+% in the capture -> their Msg3 is corrupted on-air (RACH collision/cancellation),
+% not a decode-parameter problem. Decoding the successful procedures (seq 2, 12)
+% is the correct outcome; no RNTI rescue needed.
+% --- msg3OptOverrides quick reference (override buildMsg3ManualConfig defaults) ---
+% Nest exactly like the cfg struct. Most-used knobs:
+%   DELTA / TIMING SEARCH (the "delta" window around the nominal Msg3 start):
+%     msg3OptOverrides.search.halfWidthSamples  = 2400; % +/- window @ detFs (default 2400 ~= +/-0.156 ms)
+%     msg3OptOverrides.search.coarseStepSamples = 20;   % coarse step (~halfWidth/step evals)
+%     msg3OptOverrides.search.biasDetSamples    = 0;    % shift window center (+later / -earlier)
+%     msg3OptOverrides.search.nsubframeRange     = 0:9; % DMRS NSubframe sweep
+%   RESCUES (only if CRC keeps failing at high corr):
+%     msg3OptOverrides.rescue.ncellIDRange = 0:503;     % NCellID sweep (default [] = off)
+%     msg3OptOverrides.rescue.cfoSpanHz    = 300;       % +/- CFO rescue span (default 0 = off)
+%   CFO:
+%     msg3OptOverrides.decode.ultimateCfoCorrect = true; % pick better of CP- vs DMRS-based CFO
+% Full list/defaults: msg3\buildMsg3ManualConfig.m (cfg.search / cfg.rescue / cfg.decode).
+msg3OptOverrides = struct();  % leave empty to use decoder defaults
+
+% ---- [F] Run options ----
+% verbose: true = full console detail (today's behavior); false = concise summary only.
+verbose            = false;  % true: full logs  false: concise per-seq + final table
+maxJobsToDecode    = inf;    % limit to first N matched jobs (inf = all)
+
+% Commonly edited run-control flags:
+reuseExistingMsg1Csv      = false;  % force reuse of a specific Msg1 CSV (set existingMsg1Csv below)
+existingMsg1Csv           = '';     % path to existing Msg1 CSV when reuseExistingMsg1Csv=true
+autoSkipMsg1WhenCsvExists = true;   % silently reuse Msg1 CSV when one already exists for this bin
+allowWeakMsg1Fallback     = true;   % fall back to weak Msg1 candidates when no reliable ones exist
+maxMsg1CandidatesPerSeq   = 3;      % max Msg1 candidates to try per seq
+manualLikeMsg3Mode        = false;  % force manual-like bridge policy (debug; usually leave false)
+forceAcceptOnlyHintTbs    = false;  % lock TBS to hint value; leave false for auto-batch runs
+
+% Filters: run only specific preamble/seq values (leave [] for all events from MAC CSV).
+targetPreambleIdx  = [];
+targetSeq          = [];
+
+% Host log time -> IQ time fixed offset (seconds); 0 if log and IQ share the same clock.
+hostToIqTimeBiasSec = 0;
+
+% --- Advanced / rarely changed ---
+% Output file names (runPrefix is prepended automatically when not already present).
+msg1OutputCsvName = '';              % '' = <prefix>-msg1.csv
+jobsCsvName       = 'auto_msg3_jobs.csv';
+summaryCsvName    = 'auto_msg3_summary.csv';
+pipelineLogName   = 'pipeline.log';
+msg3ResultDirName = 'msg3_results';
+saveJobsCsv       = false;  % write intermediate jobs CSV (summary already contains equiv. info)
+saveMsg3ResultMat = false;  % write per-candidate .mat debug packages (deep debug only)
+
+%% =======================================================
+
+% --- Derived values (do not edit below this line in normal use) ---
+% Older/working Auto_Decode_Msg3 used this PRACH-format timing bias and a
+% very wide delta search.  The function decoder uses a much narrower default
+% search, so applying the bias to every candidate can move the true Msg3 out
+% of range.  Keep old compatibility by trying both timing centres:
+%   bias=0                    (RAR Msg1->Msg3 subframe gap as-is)
+%   bias=prachFormatDuration  (legacy/old-pipeline anchor convention)
+% rather than silently forcing one interpretation.
+prachFormatDelayBiasTable = [0, 1, 1, 3];  % format 0/1/2/3 duration in ms
+msg3PrachFormatBiasMs     = prachFormatDelayBiasTable(chs.Format + 1);
+
 
 %% =========================
 % 2) 路径解析
 % =========================
-binFile = resolveBinFile(binFile);
-macLogCsv = resolveMacCsv(macLogCsv, binFile);
+binFile   = resolveBinFile(binFile);
 outputDir = resolveOutputDir(outputDir, scriptDir, binFile);
 runPrefix = makeRunPrefix(binFile);
+macLogCsv = resolveMacCsv(macLogCsv, binFile, runPrefix);
+if strlength(string(macLogCsv)) == 0
+    if ~exist(outputDir, 'dir'), mkdir(outputDir); end
+    handleMissingMacCsv(binFile, runPrefix, outputDir);
+    return;
+end
 if strlength(string(msg1OutputCsvName)) == 0
     msg1OutputCsvName = sprintf('%s-msg1.csv', runPrefix);
 end
@@ -155,13 +197,12 @@ if saveMsg3ResultMat && ~exist(msg3ResultDir, 'dir')
     mkdir(msg3ResultDir);
 end
 
-msg1Script = fullfile(scriptDir, 'PRACH_msg1_chunk_realign_opt.m');
-msg3Script = fullfile(scriptDir, 'Auto_Decode_Msg3.m');
+msg1Script = fullfile(scriptDir, 'msg1', 'PRACH_msg1_detect_for_msg3.m');
 
 writeTextFile(pipelineLogPath, sprintf('[pipeline start] %s\n', datestr(now, 'yyyy-mm-dd HH:MM:SS')));
 printStatus('================ 全自动 Msg1->Msg3 流水线 ================');
 printStatus('entry     : Run_Full_Auto_Msg1_Msg3.m');
-printStatus('pipeline  : Msg1(PRACH_msg1_chunk_realign_opt.m) -> Msg3(Auto_Decode_Msg3.m)');
+printStatus('pipeline  : Msg1(PRACH_msg1_detect_for_msg3.m) -> Msg3(decodeMsg3ManualConfig)');
 printStatus(sprintf('binFile   : %s', binFile));
 printStatus(sprintf('macLogCsv : %s', macLogCsv));
 printStatus(sprintf('outputDir : %s', outputDir));
@@ -204,58 +245,14 @@ else
     printStatus(' ');
     printStatus('[STEP1/3] 寻找 Msg1');
     printStatus(sprintf('[AUTO] 因不存在文件 %s，开始 Msg1 检测。', msg1OutputCsv));
-    printStatus(sprintf('[AUTO] 初始参数: rawFs=%.3fMHz, detFs=%.3fMHz, decim=%d, speed=%s, blind=%s, reliable_th=%.3f', ...
-        rawFs/1e6, detFs/1e6, decim, string(msg1SpeedPreset), string(msg1BlindSearchProtection), msg1MinReliableHitScoreForMsg3));
-    msg1Cfg = struct();
-    msg1Cfg.binFile = binFile;
-    msg1Cfg.outputCsv = msg1OutputCsv;
-    msg1Cfg.macLogCsv = macLogCsv;
-    msg1Cfg.targetPreambleIdx = [];
-    msg1Cfg.targetSeq = [];
-    msg1Cfg.targetTimeTolSec = maxPrachTimeErrSec;
-    msg1Cfg.hostToIqTimeBiasSec = hostToIqTimeBiasSec;
-    msg1Cfg.targetPreambleOnlyDetect = false;
-    msg1Cfg.speedPreset = msg1SpeedPreset;
-    msg1Cfg.blindSearchProtection = msg1BlindSearchProtection;
-    msg1Cfg.minReliableHitScoreForMsg3 = msg1MinReliableHitScoreForMsg3;
-    msg1Cfg.rawFs = rawFs;
-    msg1Cfg.detFs = detFs;
-    msg1Cfg.decim = decim;
-    msg1Cfg.ue = ue;
-    msg1Cfg.chs = chs;
-    switch lower(string(msg1SensitivityPreset))
-        case "normal"
-        case "weak"
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'hitScoreMin', 2e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'timingMinAdoptScore', 3e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'timingMinLockScore', 5e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'lockScoreThresh', 5e-4);
-            msg1Cfg.minReliableHitScoreForMsg3 = min(msg1Cfg.minReliableHitScoreForMsg3, 5e-4);
-        case {"ultra_weak", "ultraweak"}
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'hitScoreMin', 1e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'timingMinAdoptScore', 1e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'timingMinLockScore', 2e-4);
-            msg1Cfg = setMsg1CfgDefault(msg1Cfg, 'lockScoreThresh', 2e-4);
-            msg1Cfg.minReliableHitScoreForMsg3 = min(msg1Cfg.minReliableHitScoreForMsg3, 2e-4);
-        otherwise
-            error('未知 msg1SensitivityPreset=%s，允许: normal|weak|ultra_weak', string(msg1SensitivityPreset));
-    end
-    if ~isempty(fieldnames(msg1OptOverrides))
-        extraFields = fieldnames(msg1OptOverrides);
-        for ii = 1:numel(extraFields)
-            msg1Cfg.(extraFields{ii}) = msg1OptOverrides.(extraFields{ii});
-        end
-        printStatus(sprintf('[AUTO] 额外注入 Msg1 超参: %s', strjoin(extraFields, ', ')));
-    end
-    printStatus(sprintf('[AUTO] Msg1 sensitivity=%s, hitScoreMin=%s, reliableHit=%s, timingAdopt=%s, timingLock=%s, lockScore=%s', ...
-        string(msg1SensitivityPreset), ...
-        fmtOptScalar(msg1Cfg, 'hitScoreMin'), ...
-        fmtOptScalar(msg1Cfg, 'minReliableHitScoreForMsg3'), ...
-        fmtOptScalar(msg1Cfg, 'timingMinAdoptScore'), ...
-        fmtOptScalar(msg1Cfg, 'timingMinLockScore'), ...
-        fmtOptScalar(msg1Cfg, 'lockScoreThresh')));
+    printStatus(sprintf('[AUTO] 初始参数: rawFs=%.3fMHz, detFs=%.3fMHz, decim=%d, sensitivity=%s, reliable_th=%.4g', ...
+        rawFs/1e6, detFs/1e6, decim, string(msg1SensitivityPreset), msg1MinReliableHitScoreForMsg3));
+    msg1Cfg = buildNewDetectorMsg1Cfg(binFile, msg1OutputCsv, rawFs, detFs, ue, chs, ...
+        msg1SensitivityPreset, msg1MinReliableHitScoreForMsg3, msg1OptOverrides);
+    printStatus(sprintf('[AUTO] Msg1 检测器: peakThresh=%s reliableHit=%.4g', ...
+        fmtOptScalar(msg1Cfg, 'peakThresh'), msg1MinReliableHitScoreForMsg3));
 
-    runMsg1Detector(msg1Cfg, msg1Script, pipelineLogPath, quietMsg1Console);
+    runMsg1Detector(msg1Cfg, msg1Script, pipelineLogPath, ~verbose);
     if ~isfile(msg1OutputCsv)
         error('Msg1检测完成后未发现输出CSV: %s', msg1OutputCsv);
     end
@@ -269,16 +266,17 @@ printStatus('[STEP2/3] 合并 Msg1 检测结果 与 MAC 先验');
 [jobs, cfgCell] = buildDecodeJobs( ...
     binFile, macLogCsv, msg1OutputCsv, targetPreambleIdx, targetSeq, ...
     hostToIqTimeBiasSec, allowWeakMsg1Fallback, forceAcceptOnlyHintTbs, maxMsg1CandidatesPerSeq, ...
-    manualLikeMsg3Mode, ue.NULRB, rawFs, detFs, decim, string(ue.DuplexMode), msg3UserHints);
+    manualLikeMsg3Mode, ue.NULRB, rawFs, detFs, decim, string(ue.DuplexMode), msg3UserHints, msg3PrachFormatBiasMs);
 
 if saveJobsCsv
     writetable(jobs, jobsCsv);
     printStatus(sprintf('[AUTO] 已写出解码任务表: %s', jobsCsv));
 end
-printStatus(sprintf('[AUTO] 任务统计: matched=%d, matched_reliable=%d, matched_weak=%d, weak_only=%d, no_prach=%d', ...
+printStatus(sprintf('[AUTO] 任务统计: matched=%d, matched_reliable=%d, matched_weak=%d, matched_reused=%d, weak_only=%d, no_prach=%d', ...
     nnz(startsWith(string(jobs.match_status), "matched")), ...
     nnz(string(jobs.match_status) == "matched_reliable"), ...
     nnz(string(jobs.match_status) == "matched_weak"), ...
+    nnz(string(jobs.match_status) == "matched_reused"), ...
     nnz(string(jobs.match_status) == "weak_only"), ...
     nnz(string(jobs.match_status) == "no_prach_same_preamble")));
 
@@ -309,18 +307,20 @@ appendTextFile(pipelineLogPath, sprintf('\n[START] Msg3 batch decode\nbin=%s\nma
 printStatus(sprintf('[AUTO] 流水线日志: %s', pipelineLogPath));
 for ii = 1:numel(runIndices)
     rowIdx = runIndices(ii);
-    printStatus('------------------------------------------------------------');
-    printStatus(sprintf('[AUTO][%d/%d] seq=%d, preamble=%d, match=%s, |dt|=%.6fs', ...
-        ii, numel(runIndices), jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), ...
-        string(jobs.match_status(rowIdx)), jobs.time_err_sec(rowIdx)));
-    printStatus(sprintf('  msg1: time=%.6fs, hit=%.4f, timing=%.4f, reliable=%d', ...
-        jobs.picked_msg1_sec(rowIdx), jobs.msg1_hit_score(rowIdx), jobs.msg1_timing_score(rowIdx), jobs.msg1_is_reliable(rowIdx)));
-    printStatus(sprintf('  link: policy=%s reason=%s occ=%d det_occ=%d det_id=%d cand=%d', ...
-        string(jobs.bridge_policy_name(rowIdx)), string(jobs.bridge_reason_code(rowIdx)), ...
-        jobs.preamble_occ_idx(rowIdx), jobs.picked_msg1_occ_idx(rowIdx), jobs.picked_det_id(rowIdx), jobs.msg1_candidate_count(rowIdx)));
-    printStatus(sprintf('  msg3: rnti=0x%s, frame=%d, sf=%d, rb_start=%d, rb_count=%d', ...
-        string(jobs.tc_rnti_hex(rowIdx)), jobs.msg3_frame(rowIdx), jobs.msg3_sf(rowIdx), ...
-        jobs.msg3_rb_start(rowIdx), jobs.msg3_rb_count(rowIdx)));
+    if verbose
+        printStatus('------------------------------------------------------------');
+        printStatus(sprintf('[AUTO][%d/%d] seq=%d, preamble=%d, match=%s, |dt|=%.6fs', ...
+            ii, numel(runIndices), jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), ...
+            string(jobs.match_status(rowIdx)), jobs.time_err_sec(rowIdx)));
+        printStatus(sprintf('  msg1: time=%.6fs, hit=%.4f, timing=%.4f, reliable=%d', ...
+            jobs.picked_msg1_sec(rowIdx), jobs.msg1_hit_score(rowIdx), jobs.msg1_timing_score(rowIdx), jobs.msg1_is_reliable(rowIdx)));
+        printStatus(sprintf('  link: policy=%s reason=%s occ=%d det_occ=%d det_id=%d cand=%d', ...
+            string(jobs.bridge_policy_name(rowIdx)), string(jobs.bridge_reason_code(rowIdx)), ...
+            jobs.preamble_occ_idx(rowIdx), jobs.picked_msg1_occ_idx(rowIdx), jobs.picked_det_id(rowIdx), jobs.msg1_candidate_count(rowIdx)));
+        printStatus(sprintf('  msg3: rnti=0x%s, frame=%d, sf=%d, rb_start=%d, rb_count=%d', ...
+            string(jobs.tc_rnti_hex(rowIdx)), jobs.msg3_frame(rowIdx), jobs.msg3_sf(rowIdx), ...
+            jobs.msg3_rb_start(rowIdx), jobs.msg3_rb_count(rowIdx)));
+    end
 
     sumRow = makeEmptySummaryRow();
     sumRow.seq = jobs.seq(rowIdx);
@@ -361,10 +361,18 @@ for ii = 1:numel(runIndices)
 
         for candIdx = 1:numel(cfgList)
             candCfg = cfgList{candIdx};
-            candCfg.prach_seqidx     = chs.SeqIdx;
-            candCfg.prach_highspeed  = chs.HighSpeed;
-            candCfg.prach_cshiftidx  = chs.CyclicShiftIdx;
-            candCfg.prach_freqoffset = chs.FreqOffset;
+            candCfg.prach_seqidx       = chs.SeqIdx;
+            candCfg.prach_highspeed    = chs.HighSpeed;
+            candCfg.prach_cshiftidx    = chs.CyclicShiftIdx;
+            candCfg.prach_freqoffset   = chs.FreqOffset;
+            candCfg.prach_format       = chs.Format;
+            if ~isfield(candCfg, 'msg3_delay_bias_ms')
+                candCfg.msg3_delay_bias_ms = 0;
+            end
+            if ~isfield(candCfg, 'prach_format_delay_bias_ms')
+                candCfg.prach_format_delay_bias_ms = msg3PrachFormatBiasMs;
+            end
+            candCfg.msg3Overrides      = msg3OptOverrides;
             logTag = sprintf('seq_%04d_pre_%02d_cand%02d', jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), candIdx);
             if saveMsg3ResultMat
                 msg3ResultMatPath = fullfile(msg3ResultDir, [logTag '.mat']);
@@ -375,21 +383,24 @@ for ii = 1:numel(runIndices)
             effectiveMsg1Sec = cfgEffectiveMsg1Sec(candCfg);
             msg3HintSummary = formatMsg3HintSummary(candCfg);
 
-            printStatus(sprintf('  try : cand=%d/%d msg1=%.6fs det_id=%d det_occ=%d', ...
-                candIdx, numel(cfgList), effectiveMsg1Sec, candCfg.msg1_det_id, candCfg.msg1_det_occ_idx));
-            printStatus(sprintf('        policy=%s reason=%s variant=%s msg3=(%d,%d) delay=%d rb=(%d,%d)', ...
-                string(candCfg.bridge_policy_name), string(candCfg.bridge_reason_code), ...
-                string(candCfg.interface_variant), candCfg.msg3_frame, candCfg.msg3_sf, candCfg.msg3_delay_ms, ...
-                candCfg.msg3_rb_start, candCfg.msg3_rb_count));
-            printStatus(sprintf('        hints : %s', msg3HintSummary));
+            if verbose
+                printStatus(sprintf('  try : cand=%d/%d msg1=%.6fs det_id=%d', ...
+                    candIdx, numel(cfgList), effectiveMsg1Sec, candCfg.msg1_det_id));
+                printStatus(sprintf('        policy=%s reason=%s variant=%s msg3=(%d,%d) delay=%d bias=%+.1f rb=(%d,%d)', ...
+                    string(candCfg.bridge_policy_name), string(candCfg.bridge_reason_code), ...
+                    string(candCfg.interface_variant), candCfg.msg3_frame, candCfg.msg3_sf, candCfg.msg3_delay_ms, ...
+                    double(candCfg.msg3_delay_bias_ms), candCfg.msg3_rb_start, candCfg.msg3_rb_count));
+                printStatus(sprintf('        hints : %s', msg3HintSummary));
+            end
             appendTextFile(pipelineLogPath, sprintf( ...
-                '\n============================================================\n[SEQ=%d PRE=%d CAND=%d/%d]\npolicy=%s\nreason=%s\nvariant=%s\nmsg1=%.6fs det_id=%d det_occ=%d rnti=0x%s msg3=(%d,%d) delay=%d rb=(%d,%d)\nhints=%s\n', ...
+                '\n============================================================\n[SEQ=%d PRE=%d CAND=%d/%d]\npolicy=%s\nreason=%s\nvariant=%s\nmsg1=%.6fs det_id=%d det_occ=%d rnti=0x%s msg3=(%d,%d) delay=%d bias=%+.1f rb=(%d,%d)\nhints=%s\n', ...
                 jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), candIdx, numel(cfgList), char(string(candCfg.bridge_policy_name)), ...
                 char(string(candCfg.bridge_reason_code)), char(string(candCfg.interface_variant)), ...
                 effectiveMsg1Sec, candCfg.msg1_det_id, candCfg.msg1_det_occ_idx, char(string(candCfg.tc_rnti_hex)), ...
-                candCfg.msg3_frame, candCfg.msg3_sf, candCfg.msg3_delay_ms, candCfg.msg3_rb_start, candCfg.msg3_rb_count, char(msg3HintSummary)));
+                candCfg.msg3_frame, candCfg.msg3_sf, candCfg.msg3_delay_ms, double(candCfg.msg3_delay_bias_ms), ...
+                candCfg.msg3_rb_start, candCfg.msg3_rb_count, char(msg3HintSummary)));
 
-            dec = runMsg3Decoder(candCfg, msg3Script, pipelineLogPath, msg3ResultMatPath, quietMsg3Console);
+            dec = runMsg3Decoder(candCfg, pipelineLogPath, msg3ResultMatPath, ~verbose);
             decAttempts{candIdx} = dec;
             if isfield(dec, 'decode_ok') && logical(dec.decode_ok)
                 successIdx = candIdx;
@@ -456,16 +467,36 @@ for ii = 1:numel(runIndices)
         sumRow.best_decode_phy_hop = string(dec.best_decode_phy_hop);
         sumRow.error_message = "";
         if dec.decode_ok
-            printStatus(sprintf('[AUTO][OK] seq=%d preamble=%d cand=%d corr=%.4f delta=%+d tbs=%d rv=%d hex=%s', ...
-                jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), chosenIdx, dec.best_corr, dec.best_decode_delta, ...
-                dec.best_decode_tbs, dec.best_decode_rv, shortHexForPrint(string(dec.decoded_hex))));
-            if saveMsg3ResultMat
-                printStatus(sprintf('  saved: mat=%s', matPaths(chosenIdx)));
+            if verbose
+                printStatus(sprintf('[AUTO][OK] seq=%d preamble=%d cand=%d corr=%.4f delta=%+d tbs=%d rv=%d hex=%s', ...
+                    jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), chosenIdx, dec.best_corr, dec.best_decode_delta, ...
+                    dec.best_decode_tbs, dec.best_decode_rv, shortHexForPrint(string(dec.decoded_hex))));
+                if saveMsg3ResultMat
+                    printStatus(sprintf('  saved: mat=%s', matPaths(chosenIdx)));
+                end
             end
+            % Always print one concise, informative result line.
+            printStatus(sprintf('[seq=%2d pre=%2d] OK    rnti=%-4s corr=%.3f delta=%+d tbs=%d  hex=%s', ...
+                jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), string(jobs.tc_rnti_hex(rowIdx)), ...
+                dec.best_corr, dec.best_decode_delta, dec.best_decode_tbs, ...
+                shortHexForPrint(string(dec.decoded_hex))));
         else
-            printStatus(sprintf('[AUTO][FAIL] seq=%d preamble=%d bestCand=%d bestCorr=%.4f bestDelta=%+d', ...
-                jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), chosenIdx, dec.best_corr, dec.best_delta));
-            printStatus(sprintf('  hex  : %s', shortHexForPrint(string(dec.decoded_hex))));
+            if verbose
+                printStatus(sprintf('[AUTO][FAIL] seq=%d preamble=%d bestCand=%d bestCorr=%.4f bestDelta=%+d', ...
+                    jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), chosenIdx, dec.best_corr, dec.best_delta));
+                printStatus(sprintf('  hex  : %s', shortHexForPrint(string(dec.decoded_hex))));
+            end
+            % Always print one concise result line, with a failure classification:
+            % high corr but no CRC pass = signal present but corrupted/collided;
+            % low corr = no clean Msg3 in the window.
+            if dec.best_corr >= 0.7
+                failReason = 'CRC fail (corrupted/collided)';
+            else
+                failReason = 'no clean Msg3 signal';
+            end
+            printStatus(sprintf('[seq=%2d pre=%2d] FAIL  rnti=%-4s corr=%.3f delta=%+d  (%s)', ...
+                jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), string(jobs.tc_rnti_hex(rowIdx)), ...
+                dec.best_corr, dec.best_delta, failReason));
         end
     catch ME
         sumRow.decode_ok = false;
@@ -509,21 +540,73 @@ function binFile = resolveBinFile(binFile)
     binFile = fullfile(p, f);
 end
 
-function macLogCsv = resolveMacCsv(macLogCsv, binFile)
+function macLogCsv = resolveMacCsv(macLogCsv, binFile, runPrefix)
     if strlength(string(macLogCsv)) > 0 && isfile(macLogCsv)
         return;
     end
     binFolder = fileparts(binFile);
+    preferred = fullfile(binFolder, sprintf('%s-msg3.csv', char(string(runPrefix))));
+    if isfile(preferred)
+        macLogCsv = preferred;
+        return;
+    end
     csvList = dir(fullfile(binFolder, '*.csv'));
+    % Filter out known pipeline-output CSVs so they don't pollute the count.
+    pipelinePatterns = {'-msg1.csv', '-auto_msg3_jobs.csv', '-auto_msg3_summary.csv', ...
+                        'msg1_for_msg3_candidates.csv', '-msg3_template.csv', ...
+                        '-pcap-cell-config.csv', '-pcap-msg3-events.csv', ...
+                        '-pcap-raw-fields.csv'};
+    keep = true(numel(csvList), 1);
+    for k = 1:numel(csvList)
+        for pi = 1:numel(pipelinePatterns)
+            if strEnds(csvList(k).name, pipelinePatterns{pi})
+                keep(k) = false;
+                break;
+            end
+        end
+    end
+    csvList = csvList(keep);
     if numel(csvList) == 1
         macLogCsv = fullfile(csvList(1).folder, csvList(1).name);
         return;
     end
-    [f, p] = uigetfile('*.csv', '请选择对应的 MAC 先验 CSV');
-    if isequal(f, 0)
-        error('未选择 MAC CSV，无法自动提取 Msg3 参数。');
+    % No unique MAC CSV found — write a template and stop cleanly.
+    % (caller must handle the empty-string return and call return)
+    macLogCsv = '';
+end
+
+function didStop = handleMissingMacCsv(binFile, runPrefix, outputDir)
+% Write a MAC CSV template next to the .bin and return true so the caller
+% can stop the script cleanly.  Returns false when a CSV was found (no-op).
+    didStop = false;
+    templateName = sprintf('%s-msg3_template.csv', runPrefix);
+    templatePath = fullfile(outputDir, templateName);
+    writeMsg3TemplateCsv(templatePath);
+    fprintf('[AUTO] No MAC CSV found for this recording.\n');
+    fprintf('[AUTO] Wrote a template to: %s\n', templatePath);
+    fprintf('[AUTO] Fill in one row per Msg3 event and re-run. Column meanings are documented in Run_Full_Auto_Msg1_Msg3.m config section [E].\n');
+    didStop = true;
+end
+
+function writeMsg3TemplateCsv(pathOut)
+% Write a MAC CSV template with the columns consumed by buildDecodeJobs().
+% Required columns are kept first. Optional Msg3 hint columns can be left
+% blank when msg3UserHints in USER CONFIG already supplies those values.
+    header = ['seq,preamble_index,rar_rnti_hex,msg3_target_frame,msg3_target_subframe,msg3_rb_start,' ...
+        'msg1_timestamp,msg1_frame,msg1_subframe,timing_offset,msg3_count,' ...
+        'msg3_tbs_bits,msg3_hint_cs,msg3_hint_ncellid,msg3_hint_cshift_base,msg3_hint_seq_group,success_level,' ...
+        'msg5_target_frame,msg5_target_subframe,msg5_rb_start,msg5_rb_count,msg5_mcs,msg5_crnti_hex'];
+    exampleRow = '1,38,0C90,145,2,2,,228,9,48,1,144,0,0,1,0,success,157,3,2,3,4,';
+    fid = fopen(pathOut, 'w');
+    if fid < 0
+        error('Cannot write MAC CSV template: %s', pathOut);
     end
-    macLogCsv = fullfile(p, f);
+    cleaner = onCleanup(@() fclose(fid));
+    fprintf(fid, '%s\n%s\n', header, exampleRow);
+end
+
+function tf = strEnds(str, suffix)
+    tf = numel(str) >= numel(suffix) && strcmp(str(end-numel(suffix)+1:end), suffix);
 end
 
 function outputDir = resolveOutputDir(outputDir, scriptDir, binFile)
@@ -605,10 +688,20 @@ function runMsg1Detector(cfg, scriptPath, logPath, quietConsole)
     end
 end
 
-function dec = runMsg3Decoder(cfg, scriptPath, logPath, resultMatPath, quietConsole)
+function dec = runMsg3Decoder(cfg, logPath, resultMatPath, quietConsole)
     cfg.auto_show_plots = false;
     cfg.auto_clear_console = false;
     if quietConsole
+        % Console stays concise (the outer [seq=...] line is the per-seq
+        % summary), but pipeline.log keeps the FULL decoder trace. So we force
+        % the decoder's detail prints ON and capture them silently with evalc:
+        % the [DeltaSearch]/[CFO]/[NSubframeSweep]/[Decode] output goes to the
+        % log file without flooding the Command Window. (Trade-off: no live
+        % "still running" heartbeat during a seq's decode; the per-seq result
+        % line prints when each seq finishes.)
+        if ~isfield(cfg, 'msg3Overrides'), cfg.msg3Overrides = struct(); end
+        if ~isfield(cfg.msg3Overrides, 'debug'), cfg.msg3Overrides.debug = struct(); end
+        cfg.msg3Overrides.debug.verbose = true;   % full detail -> captured into the log
         variantText = "";
         if isfield(cfg, 'interface_variant')
             variantText = string(cfg.interface_variant);
@@ -621,13 +714,17 @@ function dec = runMsg3Decoder(cfg, scriptPath, logPath, resultMatPath, quietCons
         if isfield(cfg, 'bridge_reason_code')
             reasonText = string(cfg.bridge_reason_code);
         end
-        appendTextFile(logPath, sprintf('[Msg3] preamble=%d rnti=%s policy=%s reason=%s variant=%s msg3=(%d,%d) delay=%d rb=(%d,%d)\n', ...
-            cfg.preamble_idx, string(cfg.tc_rnti_hex), policyText, reasonText, variantText, cfg.msg3_frame, cfg.msg3_sf, cfg.msg3_delay_ms, cfg.msg3_rb_start, cfg.msg3_rb_count));
-        [captured, dec] = runWithHeartbeatResult(@() executeMsg3Script(scriptPath, cfg), ...
-            '[STEP3/3] Msg3 still running', logPath, 15);
+        biasMs = 0;
+        if isfield(cfg, 'msg3_delay_bias_ms'), biasMs = double(cfg.msg3_delay_bias_ms); end
+        appendTextFile(logPath, sprintf('[Msg3] preamble=%d rnti=%s policy=%s reason=%s variant=%s msg3=(%d,%d) delay=%d bias=%+.1f rb=(%d,%d)\n', ...
+            cfg.preamble_idx, string(cfg.tc_rnti_hex), policyText, reasonText, variantText, cfg.msg3_frame, cfg.msg3_sf, ...
+            cfg.msg3_delay_ms, biasMs, cfg.msg3_rb_start, cfg.msg3_rb_count));
+        % evalc runs in THIS function's workspace, so `dec` is assigned here while
+        % the decoder's Command Window output is captured into `captured`.
+        captured = evalc('dec = executeMsg3ManualDecoder(cfg);');
         appendTextFile(logPath, captured);
     else
-        dec = executeMsg3Script(scriptPath, cfg);
+        dec = executeMsg3ManualDecoder(cfg);
         captured = "";
     end
     dec.msg3_log_path = string(logPath);
@@ -642,13 +739,118 @@ function executeMsg1Script(scriptPath, cfg)
     run(scriptPath);
 end
 
-function dec = executeMsg3Script(scriptPath, cfg)
-    AUTO_CFG = cfg; %#ok<NASGU>
-    run(scriptPath);
-    if exist('AUTO_DECODE_RESULT', 'var') && isstruct(AUTO_DECODE_RESULT)
-        dec = AUTO_DECODE_RESULT;
+
+function dec = executeMsg3ManualDecoder(candCfg)
+% Translate flat pipeline candCfg → new cfg format, call decodeMsg3ManualConfig,
+% then re-wrap result into the legacy dec field names the pipeline expects.
+    cfg = buildMsg3CfgFromJobCfg(candCfg);
+    r   = decodeMsg3ManualConfig(cfg);
+    dec = mapManualResultToDec(r);
+end
+
+function cfg = buildMsg3CfgFromJobCfg(candCfg)
+% Map the flat pipeline candCfg struct to buildMsg3ManualConfig format.
+    cfg = buildMsg3ManualConfig();
+    cfg.binFile    = char(candCfg.binFile);
+    cfg.rawFs      = double(candCfg.msg3_rawFs);
+    cfg.detFs      = double(candCfg.msg3_detFs);
+    cfg.NULRB      = double(candCfg.msg3_nulrb);
+    cfg.duplexMode = char(string(candCfg.msg3_duplex_mode));
+    cfg.NCellID    = double(candCfg.msg3_hint_ncellid);
+    % Parse RNTI from hex string (handles '0x0C90' or 'C90' or decimal fallback)
+    rntiStr = strtrim(strrep(char(string(candCfg.tc_rnti_hex)), '0x', ''));
+    if ~isempty(rntiStr) && all(ismember(lower(rntiStr), '0123456789abcdef'))
+        cfg.RNTI = hex2dec(rntiStr);
     else
-        error('Auto_Decode_Msg3.m 未返回 AUTO_DECODE_RESULT。');
+        cfg.RNTI = str2double(rntiStr);
+    end
+    % manual_like_forced sets approx_prach_sec_iq = NaN and puts the IQ-
+    % domain time (host_to_iq_time_bias_sec = 0) into approx_prach_sec_csv.
+    msg1Sec = double(candCfg.approx_prach_sec_iq);
+    if ~isfinite(msg1Sec) && isfield(candCfg, 'approx_prach_sec_csv')
+        msg1Sec = double(candCfg.approx_prach_sec_csv);
+    end
+    cfg.msg1.timeSec      = msg1Sec;
+    cfg.msg3.frame        = double(candCfg.msg3_frame);
+    cfg.msg3.subframe     = double(candCfg.msg3_sf);
+    cfg.msg3.delayMs      = double(candCfg.msg3_delay_ms);
+    cfg.msg3.rbStart      = double(candCfg.msg3_rb_start);
+    cfg.msg3.rbCount      = double(candCfg.msg3_rb_count);
+    cfg.rar.taCmd         = double(candCfg.timing_offset_cmd);
+    cfg.dmrs.seqGroup       = double(candCfg.msg3_hint_seq_group);
+    cfg.dmrs.cyclicShift    = double(candCfg.msg3_hint_cshift_base);
+    cfg.dmrs.dynCyclicShift = double(candCfg.msg3_hint_cs);
+    if ~isfinite(cfg.NCellID)
+        error('Msg3 NCellID is missing. Use the per-bin PCAP generated CSV or set msg3UserHints.ncellid deliberately.');
+    end
+    if ~isfinite(cfg.dmrs.seqGroup)
+        error('Msg3 seq_group/groupAssignmentPUSCH is missing. Verify this bin''s SIB2 PCAP extraction or set msg3UserHints.seq_group deliberately.');
+    end
+    if ~isfinite(cfg.dmrs.cyclicShift)
+        error('Msg3 cshift_base/cyclicShift is missing. Verify this bin''s SIB2 PCAP extraction or set msg3UserHints.cshift_base deliberately.');
+    end
+    if ~isfinite(cfg.dmrs.dynCyclicShift)
+        cfg.dmrs.dynCyclicShift = 0;
+    end
+    tbs = double(candCfg.msg3_hint_tbs_first);
+    if isfinite(tbs) && tbs > 0
+        cfg.decode.tbsHint = tbs;
+    end
+    if isfield(candCfg, 'msg3_accept_only_hint_tbs')
+        cfg.decode.strictMode = logical(candCfg.msg3_accept_only_hint_tbs);
+    end
+    % Optional manual timing bias. This is normally zero because msg3_delay_ms
+    % is already Msg1-start -> Msg3-start from the MAC/PCAP frame relation.
+    if isfield(candCfg, 'msg3_delay_bias_ms') && candCfg.msg3_delay_bias_ms ~= 0
+        cfg.msg3.delayMs = cfg.msg3.delayMs + double(candCfg.msg3_delay_bias_ms);
+    end
+    if isfield(candCfg, 'msg3Overrides') && isstruct(candCfg.msg3Overrides)
+        cfg = applyNestedOverrides(cfg, candCfg.msg3Overrides);
+    end
+end
+
+function base = applyNestedOverrides(base, ov)
+% Apply one- or two-level struct overrides: ov.field or ov.group.field -> base.
+    for fn = fieldnames(ov).'
+        f = fn{1};
+        if isstruct(ov.(f)) && isfield(base, f) && isstruct(base.(f))
+            for sf = fieldnames(ov.(f)).'
+                s = sf{1};
+                base.(f).(s) = ov.(f).(s);
+            end
+        else
+            base.(f) = ov.(f);
+        end
+    end
+end
+
+function dec = mapManualResultToDec(r)
+% Re-wrap decodeMsg3ManualConfig output into legacy pipeline field names.
+    dec.decode_ok         = r.decode_ok;
+    dec.decoded_hex       = r.decoded_hex;
+    dec.best_corr         = r.best_corr;
+    dec.best_delta        = r.best_delta;
+    dec.best_decode_delta = r.best_decode_delta;
+    dec.best_decode_rv    = r.best_decode_rv;
+    dec.best_decode_tbs   = r.best_decode_tbs;
+    dec.best_decode_rb_start = r.best_decode_rb_start;
+    dec.best_decode_rb_count = r.best_decode_rb_count;
+    dec.cfo_final_hz      = r.cfo_final_hz;
+    if r.decode_ok && isfield(r.debug, 'accepted')
+        a = r.debug.accepted;
+        dec.best_decode_shortened   = double(a.meta.shortened);
+        dec.best_decode_ncellid     = double(a.meta.ncellID);
+        dec.best_decode_cs          = double(a.meta.dynCyclicShift);
+        dec.best_decode_cshift_base = double(a.meta.cyclicShift);
+        dec.best_decode_noise       = double(a.noise);
+        dec.best_decode_phy_hop     = string(a.meta.phyHop);
+    else
+        dec.best_decode_shortened   = NaN;
+        dec.best_decode_ncellid     = NaN;
+        dec.best_decode_cs          = NaN;
+        dec.best_decode_cshift_base = NaN;
+        dec.best_decode_noise       = NaN;
+        dec.best_decode_phy_hop     = "";
     end
 end
 
@@ -660,10 +862,37 @@ function s = fmtOptScalar(cfg, fieldName)
     end
 end
 
-function cfg = setMsg1CfgDefault(cfg, fieldName, value)
-    if ~isfield(cfg, fieldName)
-        cfg.(fieldName) = value;
+function cfg = buildNewDetectorMsg1Cfg(binFile, outputCsv, rawFs, detFs, ue, chs, ...
+    sensitivityPreset, minReliableHitScoreForMsg3, optOverrides)
+% Build MSG1_AUTO_CFG for PRACH_msg1_detect_for_msg3.m.
+% sensitivityPreset maps to peakThresh; optOverrides can override any field.
+    cfg = struct();
+    cfg.binFile = binFile;
+    cfg.outputCsv = outputCsv;
+    cfg.rawFs = rawFs;
+    cfg.detFs = detFs;
+    cfg.ue = ue;
+    cfg.chs = chs;
+    switch lower(string(sensitivityPreset))
+        case 'normal'
+            cfg.peakThresh = 0.010;
+        case 'weak'
+            cfg.peakThresh = 0.002;
+        case {'ultra_weak', 'ultraweak'}
+            cfg.peakThresh = 0.0005;
+        otherwise
+            cfg.peakThresh = 0.010;
     end
+    passFields = {'peakThresh','peakThreshMode','peakThreshSigma','detectStartSec','detectEndSec','refineCfg'};
+    for fi = 1:numel(passFields)
+        fn = passFields{fi};
+        if isfield(optOverrides, fn)
+            cfg.(fn) = optOverrides.(fn);
+        end
+    end
+    % Clamp AFTER all overrides so the invariant holds against the final
+    % cfg.peakThresh (which optOverrides.peakThresh may have changed).
+    cfg.minReliableHitScoreForMsg3 = max(minReliableHitScoreForMsg3, cfg.peakThresh);
 end
 
 function txt = fmtMaybeNumber(S, fieldName)
@@ -768,7 +997,6 @@ function captured = runWithHeartbeat(runFn, label, logPath, periodSec)
     runFn();
     diary off;
     captured = readTextIfExists(diaryPath);
-    heartbeatTick([label ' done'], logPath, toc(t0));
 end
 
 function [captured, result] = runWithHeartbeatResult(runFn, label, logPath, periodSec)
@@ -788,11 +1016,12 @@ function [captured, result] = runWithHeartbeatResult(runFn, label, logPath, peri
     result = runFn();
     diary off;
     captured = readTextIfExists(diaryPath);
-    heartbeatTick([label ' done'], logPath, toc(t0));
 end
 
-function heartbeatTick(label, logPath, elapsedSec)
-    fprintf(2, '%s ... elapsed=%.1fs log=%s\n', char(string(label)), elapsedSec, logPath);
+function heartbeatTick(label, ~, elapsedSec)
+    % Compact liveness tick: no log path (printed once at startup) to avoid
+    % flooding the console on every heartbeat.
+    fprintf(2, '%s ... %.0fs\n', char(string(label)), elapsedSec);
     drawnow limitrate;
 end
 
@@ -884,11 +1113,16 @@ end
 
 function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targetPreambleIdx, targetSeq, ...
     hostToIqTimeBiasSec, allowWeakMsg1Fallback, forceAcceptOnlyHintTbs, maxMsg1CandidatesPerSeq, ...
-    manualLikeMsg3Mode, msg3Nulrb, msg3RawFs, msg3DetFs, msg3Decim, msg3DuplexMode, msg3UserHints)
+    manualLikeMsg3Mode, msg3Nulrb, msg3RawFs, msg3DetFs, msg3Decim, msg3DuplexMode, msg3UserHints, msg3PrachFormatBiasMs)
 
     macT = safeReadTable(macLogCsv);
     prachT = safeReadTable(prachDetCsv);
 
+    % MAC CSV schema:
+    %   Required columns drive task identity and Msg3 resource placement.
+    %   Optional hint columns override only when msg3UserHints.<field> is NaN.
+    %   Column aliases are accepted because different log exporters name the
+    %   same RAR/PUSCH fields differently.
     colSeq = mustFindCol(macT, {'seq'});
     colPreamble = mustFindCol(macT, {'preamble_index', 'preamble_idx'});
     colRnti = mustFindCol(macT, {'rar_rnti_hex', 'tc_rnti', 'tc_rnti_hex'});
@@ -909,6 +1143,14 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
     colMsg1Sf = findCol(macT, {'msg1_subframe'});
     colMsg1Ts = mustFindCol(macT, {'msg1_timestamp'});
     colSuccess = findCol(macT, {'success_level'});
+    % Optional Msg5 (RRC Connection Setup Complete) UL-grant columns. Absent =>
+    % Stage D skips Msg5 for that event.
+    colMsg5Frame = findCol(macT, {'msg5_target_frame'});
+    colMsg5Sf = findCol(macT, {'msg5_target_subframe'});
+    colMsg5RbStart = findCol(macT, {'msg5_rb_start'});
+    colMsg5RbCount = findCol(macT, {'msg5_rb_count'});
+    colMsg5Mcs = findCol(macT, {'msg5_mcs'});
+    colMsg5Crnti = findCol(macT, {'msg5_crnti_hex', 'crnti_hex', 'c_rnti_hex'});
 
     seqVals = toDoubleVec(macT.(colSeq));
     preVals = round(toDoubleVec(macT.(colPreamble)));
@@ -918,7 +1160,7 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
         rowMask = rowMask & ismember(preVals, round(double(targetPreambleIdx(:))));
     end
     if ~isempty(targetSeq)
-        rowMask = rowMask & (round(seqVals) == round(double(targetSeq(1))));
+        rowMask = rowMask & ismember(round(seqVals), round(double(targetSeq(:))));
     end
 
     rows = find(rowMask);
@@ -929,6 +1171,9 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
     expectedSec = nan(numel(rows), 1);
     expectedSecIq = nan(numel(rows), 1);
     for i = 1:numel(rows)
+        % msg1_timestamp is in host/log time.  Convert it to a relative
+        % second offset, then apply hostToIqTimeBiasSec so it is comparable
+        % with Msg1 detector time_sec, which is in IQ-file time.
         expectedSec(i) = estimateMsg1RelativeSec(macLogCsv, macT{rows(i), colMsg1Ts});
         if isfinite(expectedSec(i))
             expectedSecIq(i) = expectedSec(i) + hostToIqTimeBiasSec;
@@ -945,6 +1190,10 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
     prachReliable = getOptionalColumnAsLogical(prachT, 'is_reliable_for_msg3', false(height(prachT),1));
     prachDetId = (1:height(prachT)).';
 
+    % Bridge MAC events to PRACH detections before building Msg3 configs.
+    % The bridge is occurrence-based inside each preamble: the Nth MAC event
+    % for a preamble prefers the Nth detection for that preamble, then uses
+    % reliability, time error, and scores to order fallback candidates.
     [primaryIdxByLocal, primaryStatusByLocal, noteByLocal, candidateIdxByLocal, macOccByLocal, detOccByLocal, primaryReasonByLocal] = ...
         assignPrachCandidates(rows, preVals, expectedSecIq, prachPre, prachTime, prachHit, prachTiming, ...
             prachReliable, allowWeakMsg1Fallback, maxMsg1CandidatesPerSeq, bridgePolicy);
@@ -987,19 +1236,32 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
             jr.timing_offset_cmd = round(toDoubleScalar(macT{r, colTimingOffset}, 48));
         end
         jr.msg3_hint_tbs_first = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'tbs_bits', NaN), ...
-            resolveMsg3HintTbs(macT, r, colMsg3HintTbsBits, colMsg3HintTbsBytes, 144), 144, true);
+            resolveMsg3HintTbs(macT, r, colMsg3HintTbsBits, colMsg3HintTbsBytes, NaN), NaN, true);
         jr.msg3_hint_cs = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'cs', NaN), ...
             toDoubleScalarIfPresent(macT, r, colMsg3HintCs, 0), 0, true);
         jr.msg3_hint_ncellid = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'ncellid', NaN), ...
-            toDoubleScalarIfPresent(macT, r, colMsg3HintNCellId, 0), 0, true);
+            toDoubleScalarIfPresent(macT, r, colMsg3HintNCellId, NaN), NaN, true);
         jr.msg3_hint_cshift_base = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'cshift_base', NaN), ...
-            toDoubleScalarIfPresent(macT, r, colMsg3HintCshiftBase, 0), 0, true);
+            toDoubleScalarIfPresent(macT, r, colMsg3HintCshiftBase, NaN), NaN, true);
         jr.msg3_hint_seq_group = resolveUserOrCsvHint(getStructFieldOrDefault(msg3UserHints, 'seq_group', NaN), ...
-            toDoubleScalarIfPresent(macT, r, colMsg3HintSeqGroup, 0), 0, true);
+            toDoubleScalarIfPresent(macT, r, colMsg3HintSeqGroup, NaN), NaN, true);
         jr.success_level = string(getSuccessText(macT, r, colSuccess));
         jr.match_status = string(matchStatus);
         jr.match_note = string(note);
         jr.msg1_candidate_count = numel(candidateIdx);
+        % Msg1 SFN/subframe + Msg5 schedule, carried for Stage D (Msg5 decode).
+        jr.msg1_frame    = toDoubleScalarIfPresent(macT, r, colMsg1Frame, NaN);
+        jr.msg1_subframe = toDoubleScalarIfPresent(macT, r, colMsg1Sf, NaN);
+        jr.msg5_frame    = toDoubleScalarIfPresent(macT, r, colMsg5Frame, NaN);
+        jr.msg5_subframe = toDoubleScalarIfPresent(macT, r, colMsg5Sf, NaN);
+        jr.msg5_rb_start = toDoubleScalarIfPresent(macT, r, colMsg5RbStart, NaN);
+        jr.msg5_rb_count = toDoubleScalarIfPresent(macT, r, colMsg5RbCount, NaN);
+        jr.msg5_mcs      = toDoubleScalarIfPresent(macT, r, colMsg5Mcs, NaN);
+        if isempty(colMsg5Crnti)
+            jr.msg5_crnti_hex = "";
+        else
+            jr.msg5_crnti_hex = string(normalizeHexText(macT{r, colMsg5Crnti}));
+        end
 
         if isfinite(pickIdx)
             jr.picked_msg1_sec = prachTime(pickIdx);
@@ -1020,12 +1282,16 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
             targetMsg3Sf = jr.msg3_sf;
             schedMsg3Frame = toRowNumber(macT, r, colMsg3SchedFrame, NaN);
             schedMsg3Sf = toRowNumber(macT, r, colMsg3SchedSf, NaN);
-            msg3DelayMs = inferMsg3DelayMs(msg1Frame, msg1Sf, targetMsg3Frame, targetMsg3Sf);
+            [msg3DelayMs, delayFromFrames] = inferMsg3DelayMs(msg1Frame, msg1Sf, targetMsg3Frame, targetMsg3Sf);
             jr.msg3_delay_ms = msg3DelayMs;
             rbCountSourceName = "";
             if ~isempty(colRbCount)
                 rbCountSourceName = string(colRbCount);
             end
+            % cfgCell{i} is the actual Stage-C input.  One jobs row may
+            % expand to multiple Msg3 cfg variants because real MAC logs can
+            % be ambiguous about delay and RB count.  Stage-C tries variants
+            % in order and accepts the first CRC-successful decode.
             cfgList = {};
             for kk = 1:numel(candidateIdx)
                 candIdx = candidateIdx(kk);
@@ -1060,6 +1326,8 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
                 cfg.manual_like_mode = logical(manualLikeMsg3Mode);
                 cfg.bridge_policy_name = string(bridgePolicy);
                 cfg.bridge_reason_code = string(primaryReasonByLocal(i));
+                cfg.msg3_delay_bias_ms = 0;
+                cfg.prach_format_delay_bias_ms = msg3PrachFormatBiasMs;
                 policyCtx = struct( ...
                     'bridgePolicy', string(bridgePolicy), ...
                     'msg1TimeSec', prachTime(candIdx), ...
@@ -1068,6 +1336,7 @@ function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targ
                     'schedFrame', schedMsg3Frame, ...
                     'schedSf', schedMsg3Sf, ...
                     'heuristicDelayMs', msg3DelayMs, ...
+                    'delayFromFrames', delayFromFrames, ...
                     'csvRbCount', jr.msg3_rb_count, ...
                     'rbCountSourceName', rbCountSourceName, ...
                     'hostToIqTimeBiasSec', hostToIqTimeBiasSec);
@@ -1155,6 +1424,19 @@ function [primaryIdxByLocal, primaryStatusByLocal, noteByLocal, candidateIdxByLo
                 detOccByLocal(localIdx) = find(detAll == pickIdx, 1, 'first');
                 primaryReasonByLocal(localIdx) = primaryReasonQueue(occ);
                 noteByLocal(localIdx) = sprintf('同 preamble 第%d次事件 -> 第%d个检测候选', occ, detOccByLocal(localIdx));
+            elseif ~isempty(primaryQueue)
+                % Do not silently drop later MAC/RAR events that reuse the
+                % same preamble just because Msg1 detection produced fewer
+                % same-preamble hits. Still build a decode job using the
+                % best available same-preamble detection candidates; per-row
+                % RNTI/RAR/MCS/timing remain distinct, so CRC is the arbiter.
+                pickIdx = primaryQueue(end);
+                primaryIdxByLocal(localIdx) = pickIdx;
+                primaryStatusByLocal(localIdx) = "matched_reused";
+                detOccByLocal(localIdx) = find(detAll == pickIdx, 1, 'first');
+                primaryReasonByLocal(localIdx) = "reuse_same_preamble_detection";
+                noteByLocal(localIdx) = sprintf('同 preamble 仅检测到%d次，当前第%d次事件复用第%d个检测候选并继续解码', ...
+                    numel(primaryQueue), occ, detOccByLocal(localIdx));
             elseif ~isempty(detAll) && ~isempty(detWeak) && ~allowWeakMsg1Fallback
                 primaryStatusByLocal(localIdx) = "weak_only";
                 primaryReasonByLocal(localIdx) = "weak_blocked";
@@ -1248,6 +1530,8 @@ function cfgList = buildMsg3BridgePolicyCfgs(baseCfg, policyCtx)
         cfg.bridge_policy_name = "manual_like_forced";
         cfg.bridge_reason_code = "manual_like_forced";
         cfgList = {cfg};
+        cfgList = addMsg3DelayBiasVariants(cfgList);
+        cfgList = dedupeInterfaceCfgs(cfgList);
         return;
     end
 
@@ -1265,8 +1549,10 @@ function cfgList = buildMsg3BridgePolicyCfgs(baseCfg, policyCtx)
     heuristicCfg.interface_variant = "heuristic";
     heuristicCfg.bridge_policy_name = "heuristic_fallback";
     heuristicCfg.bridge_reason_code = "heuristic_fallback";
-    cfgList = [cfgList; buildMsg3InterfaceVariantCfgs(heuristicCfg, policyCtx.rbCountSourceName, false)];
+    delayFromFrames = isfield(policyCtx, 'delayFromFrames') && logical(policyCtx.delayFromFrames);
+    cfgList = [cfgList; buildMsg3InterfaceVariantCfgs(heuristicCfg, policyCtx.rbCountSourceName, false, delayFromFrames)];
 
+    cfgList = addMsg3DelayBiasVariants(cfgList);
     cfgList = dedupeInterfaceCfgs(cfgList);
 end
 
@@ -1280,21 +1566,45 @@ function cfg = applyMsg3BridgeSettings(cfg, msg1TimeSec, msg3Frame, msg3Sf, msg3
     cfg.msg3_rb_count = msg3RbCount;
 end
 
-function cfgList = buildMsg3InterfaceVariantCfgs(baseCfg, rbCountSourceName, useSchedLabel)
+function cfgList = buildMsg3InterfaceVariantCfgs(baseCfg, rbCountSourceName, useSchedLabel, delayFromFrames)
+    if nargin < 4, delayFromFrames = false; end
     cfgList = {baseCfg};
 
     addRb1Variant = strcmpi(char(rbCountSourceName), 'msg3_count') && baseCfg.msg3_rb_count ~= 1;
-    addDelay11Variant = baseCfg.msg3_delay_ms ~= 11;
+    % Only add a delay=11 fallback when the delay was NOT computed from real
+    % msg1_frame/msg1_subframe data in the CSV.  When those fields are present,
+    % inferMsg3DelayMs already gives the correct scheduled gap (e.g. 18 ms);
+    % adding 11 ms on top is a legacy artefact from when frame info was absent.
+    addDelay11Variant = ~delayFromFrames && (baseCfg.msg3_delay_ms ~= 11);
 
-    if addRb1Variant || addDelay11Variant
+    % Each axis (rb count, delay) varies independently — no cross-coupling.
+    % When msg3_count is the rb column its value is often a transmission count
+    % rather than an RB count, so rb=1 is the most likely correct value.
+    % Variants added (up to 3 extra beyond the base):
+    %   addRb1 only          -> (delay=original, rb=1)
+    %   addDelay11 only      -> (delay=11,       rb=original)
+    %   both                 -> (delay=original, rb=1)
+    %                           (delay=11,       rb=original)
+    %                           (delay=11,       rb=1)
+    if addRb1Variant
         cfg = baseCfg;
-        if addRb1Variant
-            cfg.msg3_rb_count = 1;
-        end
-        if addDelay11Variant
-            cfg.msg3_delay_ms = 11;
-        end
-        cfg.interface_variant = makeInterfaceVariantLabel(baseCfg.interface_variant, addDelay11Variant, addRb1Variant, useSchedLabel);
+        cfg.msg3_rb_count = 1;
+        cfg.interface_variant = makeInterfaceVariantLabel(baseCfg.interface_variant, false, true, useSchedLabel);
+        cfgList{end+1,1} = cfg;
+    end
+
+    if addDelay11Variant
+        cfg = baseCfg;
+        cfg.msg3_delay_ms = 11;
+        cfg.interface_variant = makeInterfaceVariantLabel(baseCfg.interface_variant, true, false, useSchedLabel);
+        cfgList{end+1,1} = cfg;
+    end
+
+    if addRb1Variant && addDelay11Variant
+        cfg = baseCfg;
+        cfg.msg3_rb_count = 1;
+        cfg.msg3_delay_ms = 11;
+        cfg.interface_variant = makeInterfaceVariantLabel(baseCfg.interface_variant, true, true, useSchedLabel);
         cfgList{end+1,1} = cfg;
     end
 end
@@ -1316,12 +1626,52 @@ function label = makeInterfaceVariantLabel(baseLabel, useDelay11, useRb1, useSch
     label = strjoin(parts, "_");
 end
 
+function cfgList = addMsg3DelayBiasVariants(cfgList)
+% Try both timing-anchor conventions.  The old decoder globally added the
+% PRACH format duration (format 3 => +3 ms) and survived because it searched
+% +/-24000 samples.  The new decoder's default window is deliberately narrow,
+% so each convention must be represented by its own centre.
+out = {};
+for i = 1:numel(cfgList)
+    cfg = cfgList{i};
+    if ~isfield(cfg, 'msg3_delay_bias_ms') || ~isfinite(double(cfg.msg3_delay_bias_ms))
+        cfg.msg3_delay_bias_ms = 0;
+    end
+    out{end+1,1} = cfg; %#ok<AGROW>
+
+    legacyBias = 0;
+    if isfield(cfg, 'prach_format_delay_bias_ms')
+        legacyBias = double(cfg.prach_format_delay_bias_ms);
+    end
+    if isfinite(legacyBias) && legacyBias ~= 0 && abs(double(cfg.msg3_delay_bias_ms) - legacyBias) > eps
+        cfgBias = cfg;
+        cfgBias.msg3_delay_bias_ms = legacyBias;
+        cfgBias.interface_variant = makeInterfaceVariantLabelWithExtra(cfg.interface_variant, sprintf('bias%+.1fms', legacyBias));
+        out{end+1,1} = cfgBias; %#ok<AGROW>
+    end
+end
+cfgList = out;
+end
+
+function label = makeInterfaceVariantLabelWithExtra(baseLabel, extra)
+parts = strings(0,1);
+if strlength(string(baseLabel)) > 0
+    parts(end+1,1) = string(baseLabel);
+end
+parts(end+1,1) = string(extra);
+label = strjoin(parts, "_");
+end
+
 function out = dedupeInterfaceCfgs(cfgList)
     out = {};
     seen = strings(0,1);
     for i = 1:numel(cfgList)
         cfg = cfgList{i};
-        key = sprintf('%d|%d|%d|%d|%g', cfg.msg3_frame, cfg.msg3_sf, cfg.msg3_delay_ms, cfg.msg3_rb_count, cfgEffectiveMsg1Sec(cfg));
+        biasMs = 0;
+        if isfield(cfg, 'msg3_delay_bias_ms')
+            biasMs = double(cfg.msg3_delay_bias_ms);
+        end
+        key = sprintf('%d|%d|%d|%d|%g|%g', cfg.msg3_frame, cfg.msg3_sf, cfg.msg3_delay_ms, cfg.msg3_rb_count, cfgEffectiveMsg1Sec(cfg), biasMs);
         if any(seen == string(key))
             continue;
         end
@@ -1470,14 +1820,19 @@ function txt = normalizeHexText(x)
     end
 end
 
-function out = inferMsg3DelayMs(msg1Frame, msg1Sf, msg3Frame, msg3Sf)
+function [out, fromFrames] = inferMsg3DelayMs(msg1Frame, msg1Sf, msg3Frame, msg3Sf)
+% Returns delay in ms and whether it was computed from real frame data.
+% fromFrames=false means the 11 ms default was used (frames were missing or
+% out of range) and a delay=11 fallback variant is still worth trying.
     if ~all(isfinite([msg1Frame, msg1Sf, msg3Frame, msg3Sf]))
-        out = 11;
+        out = 11; fromFrames = false;
         return;
     end
-    out = round((msg3Frame - msg1Frame) * 10 + (msg3Sf - msg1Sf));
-    if out <= 0 || out > 100
-        out = 11;
+    computed = round((msg3Frame - msg1Frame) * 10 + (msg3Sf - msg1Sf));
+    if computed <= 0 || computed > 100
+        out = 11; fromFrames = false;
+    else
+        out = computed; fromFrames = true;
     end
 end
 
@@ -1605,7 +1960,15 @@ function row = makeEmptyJobRow()
         'msg3_hint_ncellid', NaN, ...
         'msg3_hint_cshift_base', NaN, ...
         'msg3_hint_seq_group', NaN, ...
-        'timing_offset_cmd', NaN);
+        'timing_offset_cmd', NaN, ...
+        'msg1_frame', NaN, ...
+        'msg1_subframe', NaN, ...
+        'msg5_frame', NaN, ...
+        'msg5_subframe', NaN, ...
+        'msg5_rb_start', NaN, ...
+        'msg5_rb_count', NaN, ...
+        'msg5_mcs', NaN, ...
+        'msg5_crnti_hex', "");
 end
 
 function row = makeEmptySummaryRow()
