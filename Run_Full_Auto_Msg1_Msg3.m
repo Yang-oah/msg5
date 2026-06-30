@@ -508,6 +508,11 @@ for ii = 1:numel(runIndices)
             jobs.seq(rowIdx), jobs.preamble_idx(rowIdx), ME.message));
     end
 
+    % Stage D: decode Msg5 (RRC Connection Setup Complete) if the MAC CSV
+    % carried a Msg5 schedule for this event. Isolated so it never affects the
+    % Msg3 result above; tags sumRow.msg5_status.
+    sumRow = runStageDMsg5(sumRow, jobs, rowIdx, binFile, ue, rawFs, detFs);
+
     summaryRows(end+1,1) = sumRow; %#ok<SAGROW>
     % Checkpoint every 5 jobs for crash safety; avoids O(N²) rewrite each iteration.
     if mod(ii, 5) == 0
@@ -746,6 +751,73 @@ function dec = executeMsg3ManualDecoder(candCfg)
     cfg = buildMsg3CfgFromJobCfg(candCfg);
     r   = decodeMsg3ManualConfig(cfg);
     dec = mapManualResultToDec(r);
+end
+
+function sumRow = runStageDMsg5(sumRow, jobs, rowIdx, binFile, ue, rawFs, detFs)
+% Stage D: decode Msg5 (RRC Connection Setup Complete) for one event when the
+% MAC CSV carried a Msg5 UL-grant. Reuses the per-event Msg1 anchor
+% (picked_msg1_sec) and the resolved Msg3 PHY hints (NCellID/seqGroup/
+% cyclicShift/dynCyclicShift). C-RNTI defaults to the TC-RNTI used for Msg3.
+% Fully isolated in a try so a Msg5 failure never disturbs the Msg3 result.
+sumRow.msg5_status = "skipped_no_schedule";
+m5f   = jobs.msg5_frame(rowIdx);
+m5rb  = jobs.msg5_rb_start(rowIdx);
+m5mcs = jobs.msg5_mcs(rowIdx);
+msg1Sec = jobs.picked_msg1_sec(rowIdx);
+if ~isfinite(m5f) || ~isfinite(m5rb) || ~isfinite(m5mcs) || ~isfinite(msg1Sec)
+    return;   % no Msg5 schedule (or no Msg1 anchor) for this event
+end
+try
+    cfg = buildMsg5ManualConfig();
+    cfg.binFile    = char(binFile);
+    cfg.rawFs      = double(rawFs);
+    cfg.detFs      = double(detFs);
+    cfg.NULRB      = double(ue.NULRB);
+    cfg.duplexMode = char(string(ue.DuplexMode));
+    cfg.NCellID    = double(jobs.msg3_hint_ncellid(rowIdx));
+    % C-RNTI: explicit msg5_crnti_hex if present, else the TC-RNTI.
+    crntiHex = strtrim(strrep(char(string(jobs.msg5_crnti_hex(rowIdx))), '0x', ''));
+    if isempty(crntiHex) || ~all(ismember(lower(crntiHex), '0123456789abcdef'))
+        crntiHex = strtrim(strrep(char(string(jobs.tc_rnti_hex(rowIdx))), '0x', ''));
+    end
+    cfg.RNTI = hex2dec(crntiHex);
+    cfg.msg1.timeSec  = double(msg1Sec);
+    cfg.msg1.frame    = double(jobs.msg1_frame(rowIdx));
+    cfg.msg1.subframe = double(jobs.msg1_subframe(rowIdx));
+    cfg.msg5.frame    = double(m5f);
+    cfg.msg5.subframe = double(jobs.msg5_subframe(rowIdx));
+    cfg.msg5.rbStart  = double(m5rb);
+    rbc = double(jobs.msg5_rb_count(rowIdx));
+    if isfinite(rbc) && rbc >= 1
+        cfg.msg5.rbCount = rbc;
+    end
+    cfg.msg5.mcs            = double(m5mcs);
+    cfg.dmrs.seqGroup       = double(jobs.msg3_hint_seq_group(rowIdx));
+    cfg.dmrs.cyclicShift    = double(jobs.msg3_hint_cshift_base(rowIdx));
+    cfg.dmrs.dynCyclicShift = double(jobs.msg3_hint_cs(rowIdx));
+    if ~isfinite(cfg.dmrs.dynCyclicShift)
+        cfg.dmrs.dynCyclicShift = 0;
+    end
+    cfg.rar.taCmd     = double(jobs.timing_offset_cmd(rowIdx));
+    cfg.debug.verbose = false;
+
+    r = decodeMsg5ManualConfig(cfg);
+    sumRow.msg5_decode_ok   = logical(r.decode_ok);
+    sumRow.msg5_decoded_hex = string(r.decoded_hex);
+    sumRow.msg5_best_corr   = r.best_corr;
+    sumRow.msg5_tbs         = r.best_decode_tbs;
+    sumRow.msg5_delta       = r.best_decode_delta;
+    if r.decode_ok
+        sumRow.msg5_status = "ok";
+    elseif r.best_corr >= 0.7
+        sumRow.msg5_status = "crc_fail";
+    else
+        sumRow.msg5_status = "no_signal";
+    end
+catch ME
+    sumRow.msg5_status      = "error";
+    sumRow.msg5_decoded_hex = string(ME.message);
+end
 end
 
 function cfg = buildMsg3CfgFromJobCfg(candCfg)
@@ -1106,9 +1178,12 @@ function T = buildConsoleSummaryTable(summaryT)
         summaryT.best_corr, ...
         summaryT.best_decode_tbs, ...
         hexShort, ...
+        summaryT.msg5_status, ...
+        summaryT.msg5_decode_ok, ...
         'VariableNames', { ...
             'seq', 'preamble', 'status', 'ok', 'policy', 'rnti', 'cand', ...
-            'msg1_rel', 'msg1_hit', 'best_corr', 'tbs', 'hex'});
+            'msg1_rel', 'msg1_hit', 'best_corr', 'tbs', 'hex', ...
+            'msg5_status', 'msg5_ok'});
 end
 
 function [jobs, cfgCell] = buildDecodeJobs(binFile, macLogCsv, prachDetCsv, targetPreambleIdx, targetSeq, ...
@@ -2021,5 +2096,11 @@ function row = makeEmptySummaryRow()
         'best_decode_cshift_base', NaN, ...
         'best_decode_noise', NaN, ...
         'best_decode_phy_hop', "", ...
-        'error_message', "");
+        'error_message', "", ...
+        'msg5_status', "skipped_no_schedule", ...
+        'msg5_decode_ok', false, ...
+        'msg5_decoded_hex', "", ...
+        'msg5_best_corr', NaN, ...
+        'msg5_tbs', NaN, ...
+        'msg5_delta', NaN);
 end
