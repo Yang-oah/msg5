@@ -2,8 +2,9 @@
 %  Fill the USER CONFIG block for ONE event and run. Mirrors
 %  Run_Manual_Msg3_Params.m. Uses an existing Msg1 IQ anchor time.
 clear; clc;
-thisDir = fileparts(mfilename('fullpath'));
-addpath(fullfile(thisDir, 'msg5'), fullfile(thisDir, 'msg3'), fullfile(thisDir, 'utils'));
+thisDir = fileparts(mfilename('fullpath'));   % .../msg5
+rootDir = fileparts(thisDir);                 % repo root
+addpath(thisDir, fullfile(rootDir, 'msg3'), fullfile(rootDir, 'utils'));
 
 %% ===================== USER CONFIG =====================
 cfg = buildMsg5ManualConfig();
