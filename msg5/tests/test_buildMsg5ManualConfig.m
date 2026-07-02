@@ -1,6 +1,6 @@
 function test_buildMsg5ManualConfig()
 addpath(fullfile(fileparts(mfilename('fullpath')), '..'));        % msg5/
-addpath(fullfile(fileparts(mfilename('fullpath')), '..', '..', 'msg3'));
+addpath(fullfile(fileparts(mfilename('fullpath')), '..', 'lib')); % vendored msg3 core
 cfg = buildMsg5ManualConfig();
 ok = true;
 % Msg5-specific additions exist

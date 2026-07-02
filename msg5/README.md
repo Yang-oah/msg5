@@ -1,9 +1,14 @@
 # Msg5 (RRC Connection Setup Complete) Decoder
 
 This folder adds **Msg5** decoding to the existing Msg1/Msg3 pipeline. Msg5 is
-an uplink PUSCH structurally identical to Msg3, so it **reuses the `msg3/`
-decode core unchanged** — only the parameters differ (later timing anchor,
-C-RNTI scrambling, DCI-0 grant, larger transport block).
+an uplink PUSCH structurally identical to Msg3, so it **reuses the Msg3 decode
+core** — only the parameters differ (later timing anchor, C-RNTI scrambling,
+DCI-0 grant, larger transport block).
+
+**This folder is self-contained.** The Msg3 decode core and shared utilities are
+vendored into `lib/`, so `msg5/` runs on its own — you do NOT need the `msg3/`
+or `utils/` sibling folders on the machine. Copy the whole `msg5/` folder
+(including `lib/` and `tests/`) and it works anywhere.
 
 Requires the **MATLAB LTE System Toolbox** (same as the rest of the project).
 
@@ -15,23 +20,29 @@ Requires the **MATLAB LTE System Toolbox** (same as the rest of the project).
 | `buildMsg5ManualConfig.m` | Msg5 decoder config defaults (C-RNTI, larger `maxTbs`, wider search window) |
 | `decodeMsg5ManualConfig.m`| Top-level Msg5 decode — maps the Msg5 schedule into the Msg3 core and calls it |
 | `Run_Manual_Msg5.m`       | Standalone single-event harness (fill config, run, see result) |
+| `lib/`                    | Vendored Msg3 decode core + `utils/` (so this folder is standalone) |
 | `tests/`                  | Self-tests (synthetic round-trip + timing arithmetic) |
 
 The auto-pipeline integration (Stage D) lives in the main entry script
-`../Run_Full_Auto_Msg1_Msg3.m`, not here — see section 3 below.
+`../Run_Full_Auto_Msg1_Msg3.m`, not here — see section 3 below. That integration
+uses the repo's own `msg3/`/`utils/`, not this `lib/` copy.
+
+> Note: `lib/` is a **vendored copy** of `../msg3/` + `../utils/`. If you change
+> the Msg3 decode core in the repo, refresh it with
+> `cp ../msg3/*.m ../utils/*.m lib/`.
 
 ---
 
 ## 1. Confirm it works first (no capture needed)
 
-A synthetic PUSCH round-trip proves the decoder is correct on your machine.
-From the MATLAB command window, with the **repo root** as the current folder:
+A synthetic PUSCH round-trip proves the decoder is correct on your machine. The
+scripts add their own paths, so you can run from anywhere — just point MATLAB at
+the files:
 
 ```matlab
-cd <repo-root>           % the folder containing msg1/ msg3/ msg5/ ...
-run msg5\tests\test_calcMsg5StartSample.m
-run msg5\tests\test_buildMsg5ManualConfig.m
-run msg5\tests\test_msg5_synthetic.m
+run <path-to>/msg5/tests/test_calcMsg5StartSample.m
+run <path-to>/msg5/tests/test_buildMsg5ManualConfig.m
+run <path-to>/msg5/tests/test_msg5_synthetic.m
 ```
 
 Expect three `PASS` lines. The last one is the real gate — it encodes a known

@@ -3,9 +3,8 @@ function test_msg5_synthetic()
 % .bin at a known sample offset, and assert decodeMsg5ManualConfig recovers
 % the exact transport block with CRC pass.
 here = fileparts(mfilename('fullpath'));
-addpath(fullfile(here, '..'));               % msg5/
-addpath(fullfile(here, '..', '..', 'msg3')); % msg3/
-addpath(fullfile(here, '..', '..', 'utils'));% utils/
+addpath(fullfile(here, '..'));            % msg5/
+addpath(fullfile(here, '..', 'lib'));    % vendored msg3 decode core + utils
 
 rng(7);
 

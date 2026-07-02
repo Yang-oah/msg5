@@ -3,8 +3,8 @@
 %  Run_Manual_Msg3_Params.m. Uses an existing Msg1 IQ anchor time.
 clear; clc;
 thisDir = fileparts(mfilename('fullpath'));   % .../msg5
-rootDir = fileparts(thisDir);                 % repo root
-addpath(thisDir, fullfile(rootDir, 'msg3'), fullfile(rootDir, 'utils'));
+addpath(thisDir, fullfile(thisDir, 'lib'));   % lib/ vendors the msg3 decode core + utils
+                                              % so this folder runs standalone (no siblings needed)
 
 %% ===================== USER CONFIG =====================
 cfg = buildMsg5ManualConfig();
