@@ -36,9 +36,17 @@ grid(ltePUSCHDRSIndices(ue, chs)) = drs;
 wave    = lteSCFDMAModulate(ue, grid);       % length == sf_det
 
 % ---- Embed in a buffer at a known offset, add light noise ----------------
-delayMs   = 20;                       % Msg1->Msg5 gap for the test
+% Express the Msg1->Msg5 gap as frames+subframes so it round-trips through
+% calcMsg5StartSample: delayMs = frameDelta*10 + sfDelta. A 20 ms gap is
+% 2 frames (NOT frame=20 -- that would be 200 ms).
+gapFrames = 2; gapSubframe = 0;       % Msg1->Msg5 gap = 20 ms
+delayMs   = gapFrames*10 + gapSubframe;
 offset    = delayMs * sf_det;         % sample index of subframe start
-buf       = zeros(offset + sf_det + 4000, 1);
+% Tail must cover the decoder's read window: readMsg3IqWindow reads out to
+% centre + sf_det + halfWidthSamples + resampleGuard. buildMsg5ManualConfig
+% uses halfWidthSamples=4800, resampleGuard=800, so pad >= 5600 past the
+% subframe end; use 12000 for margin so readIQBlock never short-reads.
+buf       = zeros(offset + sf_det + 12000, 1);
 buf(offset+1 : offset+numel(wave)) = wave;
 buf = buf + (1e-3)*(randn(size(buf)) + 1j*randn(size(buf)));
 
@@ -54,7 +62,7 @@ cfg = buildMsg5ManualConfig();
 cfg.binFile = binPath; cfg.rawFs = detFs; cfg.detFs = detFs; cfg.NULRB = NULRB;
 cfg.NCellID = NCellID; cfg.RNTI = RNTI;
 cfg.msg1.timeSec = 0; cfg.msg1.frame = 0; cfg.msg1.subframe = 0;
-cfg.msg5.frame = delayMs; cfg.msg5.subframe = 0;   % -> delayMs ms, offset samples
+cfg.msg5.frame = gapFrames; cfg.msg5.subframe = gapSubframe;  % -> delayMs ms, offset samples
 cfg.msg5.rbStart = rbStart; cfg.msg5.rbCount = rbCount; cfg.msg5.mcs = 4; % QPSK
 cfg.rar.taCmd = 0;
 cfg.dmrs.seqGroup = 0; cfg.dmrs.cyclicShift = 0; cfg.dmrs.dynCyclicShift = 0;
